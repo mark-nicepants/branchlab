@@ -2,9 +2,9 @@
 //
 // The "harness" vitest project mirrors vite.config.ts's browser aliasing, so
 // `../lib/api` → api.mock and `../lib/events` → events.mock. That makes the
-// mock event bus the real backend for this test: `mockEmit` pushes the same
-// `chat:*` deltas the Rust chat layer emits, through the real `useChat` and
-// the real transcript components.
+// mock's chat sink the real backend for this test: `mockChatEmit` pushes the
+// same `chat:*` deltas the Rust chat layer sends over the per-workspace
+// channel, through the real `useChat` and the real transcript components.
 //
 // Scope is deliberately one flow — a streaming assistant turn end to end. The
 // mocks are a debugging aid, not a contract; a broad component suite built on
@@ -14,7 +14,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Chat } from "./Chat";
 import { useChat } from "../hooks/useChat";
-import { mockEmit } from "../lib/events.mock";
+import { mockChatEmit } from "../lib/api.mock";
 import type { Workspace } from "../lib/types";
 
 const WS_ID = "harness-ws";
@@ -73,17 +73,18 @@ beforeAll(() => {
 afterEach(cleanup);
 
 describe("Chat over the mock backend", () => {
-  it("renders a full streaming turn driven by chat:* events", async () => {
+  it("renders a full streaming turn driven by chat:* deltas", async () => {
     render(<Harness />);
 
-    // The store seeds from `chatOpen` and only then attaches listeners; an
-    // event emitted before that would be dropped, exactly as in the app.
+    // `chatOpen` binds the sink as it seeds; an event emitted before that has
+    // no sink and is dropped, exactly as in the app.
     await screen.findByText("Send a prompt to begin.");
 
     const emit = (fn: () => void) => act(() => fn());
 
     emit(() =>
-      mockEmit("chat:entry", {
+      mockChatEmit(WS_ID, {
+        type: "entry",
         workspaceId: WS_ID,
         entry: {
           type: "user",
@@ -104,7 +105,8 @@ describe("Chat over the mock backend", () => {
     expect(screen.queryByText("Send a prompt to begin.")).toBeNull();
 
     emit(() =>
-      mockEmit("chat:entry", {
+      mockChatEmit(WS_ID, {
+        type: "entry",
         workspaceId: WS_ID,
         entry: {
           type: "assistant",
@@ -123,7 +125,8 @@ describe("Chat over the mock backend", () => {
 
     // Stream a tool step: pending → completed, same blockId both times.
     const bash = (status: "pending" | "completed", output: string | null) =>
-      mockEmit("chat:block", {
+      mockChatEmit(WS_ID, {
+        type: "block",
         workspaceId: WS_ID,
         entrySeq: 2,
         block: {
@@ -144,7 +147,8 @@ describe("Chat over the mock backend", () => {
     // Stream prose in three full-block deliveries, the last one duplicated —
     // the transport is at-least-once and every event carries the whole block.
     const prose = (text: string) =>
-      mockEmit("chat:block", {
+      mockChatEmit(WS_ID, {
+        type: "block",
         workspaceId: WS_ID,
         entrySeq: 2,
         block: { type: "text", blockId: "blk-text", text },
@@ -155,7 +159,8 @@ describe("Chat over the mock backend", () => {
     emit(() => prose("All 190 tests passed."));
 
     emit(() =>
-      mockEmit("chat:turn", {
+      mockChatEmit(WS_ID, {
+        type: "turn",
         workspaceId: WS_ID,
         entrySeq: 2,
         status: "completed",

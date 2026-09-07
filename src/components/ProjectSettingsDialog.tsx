@@ -376,15 +376,23 @@ function ScriptsTab({
     setGenerating(true);
     setNotes(null);
     try {
-      const proposal = await generateSetupScripts(projectId);
+      const proposal = await toast
+        .promise(generateSetupScripts(projectId), {
+          loading: "Analyzing repo…",
+          success: "Scripts proposed — review and save",
+          error: (e) => ({
+            message: "Could not generate scripts",
+            description: String(e),
+          }),
+        })
+        .unwrap();
       setRun({
         setup_script: proposal.setup_script,
         teardown_script: proposal.teardown_script,
       });
       setNotes(proposal.notes);
-      toast.success("Scripts proposed — review and save");
-    } catch (e) {
-      toast.error("Could not generate scripts", { description: String(e) });
+    } catch {
+      /* reported by the toast */
     } finally {
       setGenerating(false);
     }

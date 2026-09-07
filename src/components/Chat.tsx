@@ -1,5 +1,13 @@
 import { ChevronUp, GitBranch } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ChatStore } from "../hooks/useChat";
 import { useClipboardImages } from "../hooks/useClipboardImages";
 import { useTodos } from "../hooks/useTodos";
@@ -11,7 +19,7 @@ import {
   renameWorkspaceBranch,
 } from "../lib/api";
 import { filterCommands, isSlashTyping } from "../lib/slash";
-import type { Workspace } from "../lib/types";
+import type { ChatPermissionEvent, Workspace } from "../lib/types";
 import { ActiveTodoStrip } from "./ActiveTodoStrip";
 import { ErrorBoundary } from "./ErrorBoundary";
 import {
@@ -91,6 +99,13 @@ export function Chat({
   const atBottom = useRef(true);
   const nameRequested = useRef(false);
 
+  // The transcript renders from a deferred copy: the click/keystroke that
+  // triggered the change paints first (sidebar highlight, cleared composer,
+  // "Loading…"), then React fills in the entries as a time-sliced transition
+  // instead of one long blocking mount. Everything that gates behavior (init
+  // prompt, busy) keeps reading the live `chat.entries`.
+  const entries = useDeferredValue(chat.entries);
+
   const trackScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -98,27 +113,36 @@ export function Chat({
   }, []);
 
   // Auto-scroll to the newest content — only while attached to the bottom.
+  // Deferred to the next frame (cancelling any pending one) so a burst of
+  // per-token `chat:block` events costs one layout read per frame, not one
+  // per event.
   useEffect(() => {
-    if (atBottom.current)
-      scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
-  }, [chat.entries]);
+    if (!atBottom.current) return;
+    const id = requestAnimationFrame(() =>
+      scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }),
+    );
+    return () => cancelAnimationFrame(id);
+  }, [entries]);
 
   // A freshly opened workspace always starts attached at the bottom.
   useEffect(() => {
     atBottom.current = true;
   }, [workspace.id]);
 
-  // Run a lifecycle action: show `display`, send `prompt`.
-  useEffect(() => {
-    if (!pendingAction || chat.busy) return;
-    const action = pendingAction;
+  // Run a lifecycle action: show `display`, send `prompt`. The effect only
+  // re-fires on a new action or when the turn ends; `send`/`onActionConsumed`
+  // are read at call time via the effect event, not tracked as deps.
+  const runAction = useEffectEvent((action: WorkspaceAction) => {
     void chat.send({
       display: action.display,
       sent: action.prompt,
       origin: "lifecycle",
     });
     onActionConsumed();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  useEffect(() => {
+    if (!pendingAction || chat.busy) return;
+    runAction(pendingAction);
   }, [pendingAction, chat.busy]);
 
   // First interaction → title the workspace: ask the engine for an AI title
@@ -166,12 +190,8 @@ export function Chat({
   // deliver survives for the next open; the empty-transcript guard keeps a
   // stale prop from ever sending it twice.
   const initPromptHandled = useRef(false);
-  useEffect(() => {
-    // `ready` gates on the delta listeners being attached — sending before
-    // that loses the entry events and the transcript stays blank until the
-    // next reload (listen() registration is async).
-    if (initPromptHandled.current || chat.loading || !chat.ready || chat.busy)
-      return;
+  const deliverInitPrompt = useEffectEvent(() => {
+    if (initPromptHandled.current) return;
     initPromptHandled.current = true;
     const text = workspace.init_prompt?.trim();
     if (!text || chat.entries.length > 0) return;
@@ -180,7 +200,13 @@ export function Chat({
     void chat
       .send({ display: text, sent: text, origin: "user" })
       .then(() => clearInitPrompt(workspace.id));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  useEffect(() => {
+    // `ready` gates on the delta listeners being attached — sending before
+    // that loses the entry events and the transcript stays blank until the
+    // next reload (listen() registration is async).
+    if (chat.loading || !chat.ready || chat.busy) return;
+    deliverInitPrompt();
   }, [chat.loading, chat.ready, chat.busy]);
 
   const saveDraft = useCallback(
@@ -235,6 +261,16 @@ export function Chat({
     setInput(`/${name} `);
   }
 
+  // Pending permissions grouped by entry, computed once per change rather than
+  // a fresh `filter` array per entry per render — the memoized turn views
+  // need a stable prop (or `undefined`) to skip re-rendering.
+  const permsBySeq = useMemo(() => {
+    const m = new Map<number, ChatPermissionEvent[]>();
+    for (const p of chat.permissions)
+      m.set(p.entrySeq, [...(m.get(p.entrySeq) ?? []), p]);
+    return m;
+  }, [chat.permissions]);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div
@@ -264,12 +300,19 @@ export function Chat({
               </span>
             </div>
           )}
-          {!chat.loading && chat.entries.length === 0 && (
-            <p className="py-10 text-center text-sm text-muted-foreground">
-              Send a prompt to begin.
-            </p>
-          )}
-          {chat.entries.map((entry) => (
+          {entries.length === 0 &&
+            (chat.loading ? (
+              // Workspace switch: acknowledge immediately rather than leaving
+              // the transcript blank until `chat_open` resolves.
+              <p className="animate-pulse py-10 text-center text-sm text-muted-foreground">
+                Loading…
+              </p>
+            ) : (
+              <p className="py-10 text-center text-sm text-muted-foreground">
+                Send a prompt to begin.
+              </p>
+            ))}
+          {entries.map((entry) => (
             // Entries render arbitrary model output (markdown, tool payloads);
             // a boundary per entry keeps one poisoned entry from taking down
             // the whole transcript.
@@ -287,9 +330,7 @@ export function Chat({
                 <MessageShell role="assistant">
                   <AssistantTurnView
                     entry={entry}
-                    permissions={chat.permissions.filter(
-                      (p) => p.entrySeq === entry.seq,
-                    )}
+                    permissions={permsBySeq.get(entry.seq)}
                     onAnswerPermission={chat.answerPermission}
                   />
                 </MessageShell>
@@ -305,7 +346,7 @@ export function Chat({
           {/* Permissions whose entry isn't in the transcript (shouldn't happen,
               but the turn must never be silently blocked) render detached. */}
           {chat.permissions
-            .filter((p) => !chat.entries.some((e) => e.seq === p.entrySeq))
+            .filter((p) => !entries.some((e) => e.seq === p.entrySeq))
             .map((p) => (
               <div key={p.requestId} className="flex w-full justify-start">
                 <div className="w-full max-w-[85%]">

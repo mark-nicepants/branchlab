@@ -9,14 +9,6 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AccountsPayload,
   BoardSnapshot,
-  ChatBlockEvent,
-  ChatCommandsEvent,
-  ChatConfigEvent,
-  ChatContextEvent,
-  ChatEntryEvent,
-  ChatPermissionEvent,
-  ChatResetEvent,
-  ChatTurnEvent,
   EventPayloads,
   GitHubLoginEvent,
   GitPayload,
@@ -106,48 +98,6 @@ export function onReviewInbox(cb: (p: ReviewInboxPayload) => void) {
 /** A device-flow login lifecycle step (code/url, success, or failure). */
 export function onGitHubLogin(cb: (p: GitHubLoginEvent) => void) {
   return on("github:login", cb);
-}
-
-// ── Chat deltas (Rust `chat` module) ──
-
-/** A new/updated timeline entry (user message, assistant turn, or system notice). */
-export function onChatEntry(cb: (p: ChatEntryEvent) => void) {
-  return on("chat:entry", cb);
-}
-
-/** A block added/updated within an assistant turn (streaming). */
-export function onChatBlock(cb: (p: ChatBlockEvent) => void) {
-  return on("chat:block", cb);
-}
-
-/** An assistant turn's state-machine transition (incl. terminal + collapse). */
-export function onChatTurn(cb: (p: ChatTurnEvent) => void) {
-  return on("chat:turn", cb);
-}
-
-/** The agent is requesting permission for a tool call. */
-export function onChatPermission(cb: (p: ChatPermissionEvent) => void) {
-  return on("chat:permission", cb);
-}
-
-/** Advertised session config options (model / reasoning / mode). */
-export function onChatConfig(cb: (p: ChatConfigEvent) => void) {
-  return on("chat:config", cb);
-}
-
-/** The conversation was reset (new engine session); refetch the snapshot. */
-export function onChatReset(cb: (p: ChatResetEvent) => void) {
-  return on("chat:reset", cb);
-}
-
-/** Context-window usage for the active turn. */
-export function onChatContext(cb: (p: ChatContextEvent) => void) {
-  return on("chat:context", cb);
-}
-
-/** Available slash commands advertised by the agent. */
-export function onChatCommands(cb: (p: ChatCommandsEvent) => void) {
-  return on("chat:commands", cb);
 }
 
 /** The "My work" board changed (any mutation, incl. backend auto-moves). */

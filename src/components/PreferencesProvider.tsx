@@ -1,4 +1,11 @@
-import { createContext, useCallback, useContext, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import {
   DEFAULTS,
   migrate,
@@ -46,12 +53,25 @@ export function PreferencesProvider({
 }) {
   const [prefs, setPrefs] = useState<Preferences>(load);
 
+  // Persist off the render path: a burst of writes (composer drafts on blur,
+  // panel resizes, the model catalog on every chat:config) used to serialize
+  // the whole blob synchronously inside the state updater, on the click's
+  // critical path. Debounce, and flush on pagehide/beforeunload so a quit
+  // mid-debounce loses nothing.
+  useEffect(() => {
+    const save = () => localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    const timer = setTimeout(save, 250);
+    window.addEventListener("pagehide", save);
+    window.addEventListener("beforeunload", save);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("pagehide", save);
+      window.removeEventListener("beforeunload", save);
+    };
+  }, [prefs]);
+
   const setPref = useCallback<PrefsCtxValue["setPref"]>((key, value) => {
-    setPrefs((prev) => {
-      const next = { ...prev, [key]: value };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      return next;
-    });
+    setPrefs((prev) => ({ ...prev, [key]: value }));
   }, []);
 
   const setWorkspacePref = useCallback<PrefsCtxValue["setWorkspacePref"]>(
@@ -59,25 +79,24 @@ export function PreferencesProvider({
       setPrefs((prev) => {
         const current = prev.workspace[workspaceId] ?? {};
         const partial = typeof update === "function" ? update(current) : update;
-        const next: Preferences = {
+        return {
           ...prev,
           workspace: {
             ...prev.workspace,
             [workspaceId]: { ...current, ...partial },
           },
         };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-        return next;
       });
     },
     [],
   );
 
-  return (
-    <PrefsCtx.Provider value={{ prefs, setPref, setWorkspacePref }}>
-      {children}
-    </PrefsCtx.Provider>
+  const value = useMemo(
+    () => ({ prefs, setPref, setWorkspacePref }),
+    [prefs, setPref, setWorkspacePref],
   );
+
+  return <PrefsCtx.Provider value={value}>{children}</PrefsCtx.Provider>;
 }
 
 export function usePreferences() {

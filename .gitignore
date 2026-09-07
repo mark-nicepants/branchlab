@@ -24,3 +24,4 @@ dist-release
 *.sln
 *.sw?
 .playwright-mcp
+dist-bench

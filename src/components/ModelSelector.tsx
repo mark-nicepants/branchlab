@@ -107,7 +107,8 @@ export function ModelSelector({ option, onChange, onManageModels }: Props) {
                   {list.map((c) => (
                     <CommandItem
                       key={c.value}
-                      value={`${provider} ${c.name} ${c.value}`}
+                      value={c.value}
+                      keywords={[provider, c.name]}
                       onSelect={() => {
                         onChange(c.value);
                         setOpen(false);

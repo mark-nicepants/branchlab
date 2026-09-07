@@ -19,8 +19,8 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, useMemo, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type {
   AssistantEntry,
@@ -35,6 +35,16 @@ import { retrySetup } from "../lib/api";
 import { toast } from "sonner";
 import { UnifiedDiff } from "./DiffBody";
 import { Button } from "@/components/ui/button";
+
+// Module-level so memoized views see stable props: an inline `[remarkGfm]` or
+// `components={{...}}` literal is a fresh object per render, which makes
+// ReactMarkdown re-parse and defeats the `memo()` on every view below.
+const REMARK_PLUGINS = [remarkGfm];
+const MD_COMPONENTS: Components = {
+  a: ({ node: _node, ...props }) => (
+    <a {...props} target="_blank" rel="noreferrer" />
+  ),
+};
 
 // ── Message base ──────────────────────────────────────────────────────────
 //
@@ -133,8 +143,15 @@ function SectionCard({
 // ── User messages ─────────────────────────────────────────────────────────
 
 /** One user entry: typed payloads get their dedicated renderer, everything
- *  else renders as the classic bubble (text + image attachments). */
-export function UserMessageView({ entry }: { entry: UserEntry }) {
+ *  else renders as the classic bubble (text + image attachments).
+ *  Entries are immutable objects from the chatState reducer, so `memo` bails
+ *  on every transcript re-render that didn't touch this entry (keystrokes,
+ *  another turn's tokens). Same for the other views below. */
+export const UserMessageView = memo(function UserMessageView({
+  entry,
+}: {
+  entry: UserEntry;
+}) {
   const typed = parseTypedDisplay(entry.display);
   if (typed?.$kind === "review") {
     return (
@@ -169,7 +186,7 @@ export function UserMessageView({ entry }: { entry: UserEntry }) {
       )}
     </MessageShell>
   );
-}
+});
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
@@ -215,7 +232,7 @@ function ReviewFeedbackMessage({ payload }: { payload: TypedDisplay }) {
 
 /** System entries: centered pills — "the room speaking", not a participant.
  *  Entries carrying setup steps render the setup progress card instead. */
-export function SystemMessageView({
+export const SystemMessageView = memo(function SystemMessageView({
   entry,
   workspaceId,
   onDeleteWorkspace,
@@ -258,7 +275,7 @@ export function SystemMessageView({
       </div>
     </MessageShell>
   );
-}
+});
 
 /** Workspace setup progress: one step row per provisioning step, updated in
  *  place via the normal `chat:entry` upsert. Failed setups offer a retry. */
@@ -415,13 +432,18 @@ interface TurnViewProps {
  * prose below it, and a quiet footer with the turn duration. Live and
  * finished turns present identically — the live turn updates in place.
  */
-export function AssistantTurnView({
+export const AssistantTurnView = memo(function AssistantTurnView({
   entry,
   permissions = [],
   onAnswerPermission,
 }: TurnViewProps) {
-  const work = entry.blocks.filter(isWorkBlock).filter((b) => !isTodoTool(b));
-  const prose = entry.blocks.filter((b) => !isWorkBlock(b));
+  const { work, prose } = useMemo(
+    () => ({
+      work: entry.blocks.filter(isWorkBlock).filter((b) => !isTodoTool(b)),
+      prose: entry.blocks.filter((b) => !isWorkBlock(b)),
+    }),
+    [entry.blocks],
+  );
   const failed = entry.status === "failed";
   const duration = entry.endedAt ? entry.endedAt - entry.startedAt : null;
   // Permissions whose tool call isn't (yet) a block render at the section end.
@@ -475,7 +497,7 @@ export function AssistantTurnView({
       )}
     </>
   );
-}
+});
 
 /** The turn's work: a summary header (always open by default) over step rows. */
 function WorkSection({
@@ -507,15 +529,18 @@ function WorkSection({
     entry.summary.commandsRun ||
     work.filter((b) => b.type === "tool" && describeTool(b).kind === "execute")
       .length;
-  let add = 0;
-  let del = 0;
-  for (const b of work) {
-    if (b.type === "tool" && b.diff) {
-      const s = diffStats(b.diff);
-      add += s.add;
-      del += s.del;
+  const { add, del } = useMemo(() => {
+    let add = 0;
+    let del = 0;
+    for (const b of work) {
+      if (b.type === "tool" && b.diff) {
+        const s = diffStats(b.diff);
+        add += s.add;
+        del += s.del;
+      }
     }
-  }
+    return { add, del };
+  }, [work]);
   const duration = entry.endedAt ? entry.endedAt - entry.startedAt : null;
 
   return (
@@ -640,7 +665,7 @@ function StepRowShell({
 }
 
 /** A reasoning step: one-line preview, expands to the full thought (markdown). */
-function ThoughtStep({
+const ThoughtStep = memo(function ThoughtStep({
   text,
   live,
   last,
@@ -667,14 +692,14 @@ function ThoughtStep({
       onToggle={() => setOpen((v) => !v)}
     >
       <div className="markdown-content text-xs text-muted-foreground">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
       </div>
     </StepRowShell>
   );
-}
+});
 
 /** A tool step: kind-specific verb/object/outcome, expands to its payload. */
-function ToolStep({
+const ToolStep = memo(function ToolStep({
   block,
   permission,
   onAnswerPermission,
@@ -732,7 +757,7 @@ function ToolStep({
       )}
     </>
   );
-}
+});
 
 /** Kind-specific expanded payload. */
 function ToolStepDetail({
@@ -744,11 +769,24 @@ function ToolStepDetail({
   kind: ToolKind;
   obj: string;
 }) {
-  if (kind === "edit" && block.diff) {
-    const unified = synthesizeDiff(
-      block.diff.oldText ?? "",
-      block.diff.newText,
-    );
+  // Diff parsing and JSON pretty-printing are the two expensive payloads here
+  // and neither depends on anything but its source field — cache per block so
+  // a re-render from streaming elsewhere in the turn doesn't redo them.
+  const hunks = useMemo(
+    () =>
+      block.diff
+        ? parseDiff(
+            synthesizeDiff(block.diff.oldText ?? "", block.diff.newText),
+          )
+        : null,
+    [block.diff],
+  );
+  const rawJson = useMemo(
+    () =>
+      block.rawOutput != null ? JSON.stringify(block.rawOutput, null, 2) : null,
+    [block.rawOutput],
+  );
+  if (kind === "edit" && block.diff && hunks) {
     const { add, del } = diffStats(block.diff);
     return (
       <div className="overflow-hidden rounded-lg border border-border">
@@ -759,7 +797,7 @@ function ToolStepDetail({
             <span className="text-deletions">−{del}</span>
           </span>
         </div>
-        <UnifiedDiff hunks={parseDiff(unified)} />
+        <UnifiedDiff hunks={hunks} />
       </div>
     );
   }
@@ -796,7 +834,7 @@ function ToolStepDetail({
   if (kind === "task" && block.output) {
     return (
       <div className="markdown-content text-xs text-muted-foreground">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
           {block.output}
         </ReactMarkdown>
       </div>
@@ -837,9 +875,9 @@ function ToolStepDetail({
           {block.output}
         </pre>
       )}
-      {!block.output && block.rawOutput != null && (
+      {!block.output && rawJson != null && (
         <pre className="max-h-64 select-text overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono">
-          {JSON.stringify(block.rawOutput, null, 2)}
+          {rawJson}
         </pre>
       )}
     </div>
@@ -893,17 +931,13 @@ export function PermissionCard({
 }
 
 /** Prose blocks (the answer) and agent-produced files, outside the work section. */
-function ProseBlock({ block }: { block: Block }) {
+const ProseBlock = memo(function ProseBlock({ block }: { block: Block }) {
   if (block.type === "text") {
     return (
       <div className="markdown-content">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          components={{
-            a: ({ node: _node, ...props }) => (
-              <a {...props} target="_blank" rel="noreferrer" />
-            ),
-          }}
+          remarkPlugins={REMARK_PLUGINS}
+          components={MD_COMPONENTS}
         >
           {block.text || ""}
         </ReactMarkdown>
@@ -914,7 +948,7 @@ function ProseBlock({ block }: { block: Block }) {
     return <FilePart name={block.name} url={block.url} mime={block.mime} />;
   }
   return null;
-}
+});
 
 function FilePart({
   name,

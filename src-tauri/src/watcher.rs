@@ -231,8 +231,11 @@ impl Inner {
             (e.path.to_string_lossy().to_string(), is_active)
         };
 
-        let diff_stat = git::diff_stat(&path);
-        let changes = if is_active { Some(git::changes(&path, "HEAD")) } else { None };
+        // One `changes` pass feeds both the sidebar stat and (active only) the
+        // Changes list — computing them separately doubled the git spawns.
+        let changes = git::changes(&path, "HEAD");
+        let diff_stat = git::stat_of(&changes);
+        let changes = is_active.then_some(changes);
         let branch = git::current_branch(&path).ok();
         let payload = GitPayload { workspace_id: workspace_id.to_string(), diff_stat, changes, branch: branch.clone() };
 

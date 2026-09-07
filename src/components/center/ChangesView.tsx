@@ -15,6 +15,7 @@ import {
   ChevronRight,
   Columns2,
   Eye,
+  Loader2,
   MessageSquare,
   Rows3,
   Send,
@@ -77,25 +78,50 @@ export function ChangesView({
   const [view, setView] = useState<ViewKind>("unified");
   const [diffs, setDiffs] = useState<Record<string, string>>({});
   const [openMap, setOpenMap] = useState<Record<string, boolean>>({});
+  const [discarding, setDiscarding] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const { changes, refreshChanges } = useWorkspaceData();
   const files: FileChange[] = changes ?? [];
   // Stable signature so we only refetch per-file diffs when the set changes,
   // not on every poll cycle even when the file list hasn't changed.
-  const signature = files
-    .map((f) => `${f.path}:${f.insertions}/${f.deletions}`)
-    .join(",");
+  const counts = (f: FileChange) => `${f.insertions}/${f.deletions}`;
+  const signature = files.map((f) => `${f.path}:${counts(f)}`).join(",");
 
+  // Each diff is a git subprocess, and the watcher fires per file write, so a
+  // signature change refetches only the files whose counts moved. A nonce (or
+  // workspace) change still refetches everything — it exists precisely for
+  // edits the counts can't see. Both are committed only after the fetch lands
+  // so a cancelled run is retried in full by the next one.
+  const fetched = useRef<{ epoch: string; counts: Record<string, string> }>({
+    epoch: "",
+    counts: {},
+  });
   useCancellableEffect(
     async (cancelled) => {
+      const epoch = `${workspaceId}:${diffNonce}`;
+      const all = fetched.current.epoch !== epoch;
+      const stale = files.filter(
+        (f) => all || fetched.current.counts[f.path] !== counts(f),
+      );
       const entries = await Promise.all(
-        files.map(
+        stale.map(
           async (f) =>
             [f.path, await workspaceFileDiff(workspaceId, f.path)] as const,
         ),
       );
-      if (!cancelled()) setDiffs(Object.fromEntries(entries));
+      if (cancelled()) return;
+      fetched.current = {
+        epoch,
+        counts: Object.fromEntries(files.map((f) => [f.path, counts(f)])),
+      };
+      const live = new Set(files.map((f) => f.path));
+      setDiffs((prev) => ({
+        ...Object.fromEntries(
+          Object.entries(prev).filter(([path]) => live.has(path)),
+        ),
+        ...Object.fromEntries(entries),
+      }));
     },
     [workspaceId, signature, diffNonce],
   );
@@ -139,10 +165,13 @@ export function ChangesView({
   const commentFiles = new Set(comments.map((c) => c.file)).size;
 
   async function discard(path: string) {
+    setDiscarding(path);
     try {
       await discardFile(workspaceId, path);
     } catch (e) {
       toast.error("Could not discard file", { description: String(e) });
+    } finally {
+      setDiscarding(null);
     }
     refreshChanges();
   }
@@ -226,6 +255,7 @@ export function ChangesView({
                 setOpenMap((m) => ({ ...m, [f.path]: !open }))
               }
               onToggleViewed={() => onToggleViewed(f.path)}
+              discarding={discarding === f.path}
               onDiscard={() => void discard(f.path)}
             />
           );
@@ -253,11 +283,15 @@ export function ChangesView({
               size="sm"
               className="h-7 text-xs"
               disabled={busy}
-              title={busy ? "Waiting for the current turn to finish" : undefined}
+              title={
+                busy ? "Waiting for the current turn to finish" : undefined
+              }
               onClick={onSendComments}
             >
               <Send className="size-3.5" /> Send{" "}
-              {comments.length === 1 ? "comment" : `${comments.length} comments`}
+              {comments.length === 1
+                ? "comment"
+                : `${comments.length} comments`}
             </Button>
           </div>
         </div>
@@ -325,6 +359,7 @@ function DiffFile({
   commenting,
   onToggleOpen,
   onToggleViewed,
+  discarding,
   onDiscard,
 }: {
   file: FileChange;
@@ -336,6 +371,7 @@ function DiffFile({
   commenting: DiffCommenting;
   onToggleOpen: () => void;
   onToggleViewed: () => void;
+  discarding: boolean;
   onDiscard: () => void;
 }) {
   const hunks = useMemo(() => parseDiff(diff), [diff]);
@@ -376,9 +412,15 @@ function DiffFile({
           variant="ghost"
           size="sm"
           className="h-6 text-xs"
+          disabled={discarding}
           onClick={onDiscard}
         >
-          <Undo2 className="size-3.5" /> Discard
+          {discarding ? (
+            <Loader2 className="size-3.5 animate-spin" />
+          ) : (
+            <Undo2 className="size-3.5" />
+          )}{" "}
+          Discard
         </Button>
         <Button
           variant="ghost"

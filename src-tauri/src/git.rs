@@ -128,34 +128,33 @@ pub fn prune_worktrees(repo: &str) {
 
 /// Uncommitted change summary: changed/untracked file count (porcelain) plus
 /// insertions/deletions (tracked via numstat vs HEAD, untracked counted as
-/// whole-file lines) — matching the totals shown in the Changes view.
+/// whole-file lines) — the same totals the Changes view shows, because it is
+/// literally folded from that view's list (one git pass, not two).
 pub fn diff_stat(path: &str) -> DiffStat {
-    let mut stat = DiffStat::default();
+    stat_of(&changes(path, "HEAD"))
+}
 
-    if let Ok(status) = git(path, &["status", "--porcelain"]) {
-        stat.files = status.lines().filter(|l| !l.trim().is_empty()).count() as u32;
-    }
+/// Fold a `changes` list into its sidebar summary.
+pub fn stat_of(changes: &[FileChange]) -> DiffStat {
+    changes.iter().fold(DiffStat::default(), |s, c| DiffStat {
+        files: s.files + 1,
+        insertions: s.insertions + c.insertions,
+        deletions: s.deletions + c.deletions,
+    })
+}
 
-    if let Ok(numstat) = git(path, &["diff", "--numstat", "HEAD"]) {
-        for line in numstat.lines() {
-            let mut cols = line.split_whitespace();
-            // Binary files show "-"; treat as 0.
-            stat.insertions += cols.next().and_then(|c| c.parse::<u32>().ok()).unwrap_or(0);
-            stat.deletions += cols.next().and_then(|c| c.parse::<u32>().ok()).unwrap_or(0);
+/// Untracked files aren't in `diff --numstat`, so their line count is read
+/// from disk. Anything over this is reported as 0 lines rather than read —
+/// a stray dump/binary in the tree must not stall every watcher tick.
+const MAX_UNTRACKED_COUNT_BYTES: u64 = 1024 * 1024;
+
+fn count_lines(full: &Path) -> u32 {
+    match std::fs::metadata(full) {
+        Ok(m) if m.len() <= MAX_UNTRACKED_COUNT_BYTES => {
+            std::fs::read_to_string(full).map(|s| s.lines().count() as u32).unwrap_or(0)
         }
+        _ => 0,
     }
-
-    // Untracked files aren't in `diff --numstat`; count their lines as
-    // insertions so the totals match the Changes view (which lists them too).
-    for file in git_out(path, &["ls-files", "--others", "--exclude-standard"]).lines() {
-        if file.is_empty() {
-            continue;
-        }
-        stat.insertions +=
-            std::fs::read_to_string(Path::new(path).join(file)).map(|s| s.lines().count() as u32).unwrap_or(0);
-    }
-
-    stat
 }
 
 /// One changed file in a working tree, relative to a comparison ref.
@@ -212,7 +211,7 @@ pub fn changes(repo: &str, against: &str) -> Vec<FileChange> {
         if path.is_empty() {
             continue;
         }
-        let ins = std::fs::read_to_string(Path::new(repo).join(path)).map(|s| s.lines().count() as u32).unwrap_or(0);
+        let ins = count_lines(&Path::new(repo).join(path));
         map.insert(
             path.to_string(),
             FileChange { path: path.to_string(), status: "untracked".into(), insertions: ins, deletions: 0 },
@@ -542,5 +541,22 @@ mod tests {
     fn read_file_rejects_path_traversal() {
         let tmp = TmpDir::new("escape");
         assert!(read_file(tmp.repo(), "../secrets").is_err());
+    }
+
+    #[test]
+    fn count_lines_caps_large_untracked_files() {
+        let tmp = TmpDir::new("count");
+        tmp.write("small.txt", b"a\nb\nc\n");
+        tmp.write("big.txt", &vec![b'\n'; MAX_UNTRACKED_COUNT_BYTES as usize + 1]);
+        assert_eq!(count_lines(&tmp.0.join("small.txt")), 3);
+        assert_eq!(count_lines(&tmp.0.join("big.txt")), 0, "over the cap: skipped, not read");
+        assert_eq!(count_lines(&tmp.0.join("missing.txt")), 0);
+    }
+
+    #[test]
+    fn stat_of_folds_changes() {
+        let fc = |ins, del| FileChange { path: String::new(), status: String::new(), insertions: ins, deletions: del };
+        assert_eq!(stat_of(&[]), DiffStat::default());
+        assert_eq!(stat_of(&[fc(3, 1), fc(0, 4)]), DiffStat { files: 2, insertions: 3, deletions: 5 });
     }
 }

@@ -2,7 +2,7 @@
 // Keeping every `invoke` call behind this module means the rest of the app
 // never types raw command-name strings, and backend changes are localized.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Account,
   ActivityEntry,
@@ -15,6 +15,7 @@ import type {
   PrSummary,
   ReviewInboxItem,
   ChatAttachment,
+  ChatEvent,
   ChatSnapshot,
   ConfigFile,
   EnvReport,
@@ -37,6 +38,11 @@ import type {
 /** Probe PATH for the external tools BranchLab depends on (opencode, git). */
 export function probeEnvironment(): Promise<EnvReport> {
   return invoke<EnvReport>("probe_environment");
+}
+
+/** Run opencode's self-updater; resolves to the installed version afterwards. */
+export function opencodeUpgrade(): Promise<string> {
+  return invoke<string>("opencode_upgrade");
 }
 
 /** Register a git repo as a project (creates its base workspace). */
@@ -277,12 +283,36 @@ export function refreshReviewInbox(): Promise<void> {
   return invoke<void>("github_refresh_review_inbox");
 }
 
-// ── Chat layer (Rust `chat` module; deltas pushed via src/lib/events.ts) ──
+// ── Chat layer (Rust `chat` module; deltas arrive over the `chatOpen` channel) ──
 
-/** Ensure the conversation + ACP engine exist and return the initial snapshot
- *  (newest page of entries + advertised config options). Call on mount. */
-export function chatOpen(workspaceId: string): Promise<ChatSnapshot> {
-  return invoke<ChatSnapshot>("chat_open", { workspaceId });
+/** The channel each open chat view bound, so `chatClose` can hand back the
+ *  exact one — the backend ignores a close for a channel it already replaced
+ *  (StrictMode remounts open → close → open in one tick). */
+const chatChannels = new Map<string, Channel<ChatEvent>>();
+
+/** Bind `onEvent` as the workspace's `chat:*` delta sink, ensure the
+ *  conversation + ACP engine exist, and return the initial snapshot (newest
+ *  page of entries + advertised config options) — one round trip, so a delta
+ *  raced during the open still arrives (before the snapshot resolves). Call on
+ *  mount; pair with `chatClose`. */
+export function chatOpen(
+  workspaceId: string,
+  onEvent: (e: ChatEvent) => void,
+): Promise<ChatSnapshot> {
+  const onEventChannel = new Channel<ChatEvent>(onEvent);
+  chatChannels.set(workspaceId, onEventChannel);
+  return invoke<ChatSnapshot>("chat_open", {
+    workspaceId,
+    onEvent: onEventChannel,
+  });
+}
+
+/** Unbind the sink `chatOpen` registered (the chat view unmounted). */
+export function chatClose(workspaceId: string): Promise<void> {
+  const onEvent = chatChannels.get(workspaceId);
+  chatChannels.delete(workspaceId);
+  if (!onEvent) return Promise.resolve();
+  return invoke<void>("chat_close", { workspaceId, onEvent });
 }
 
 /** Last todo list pushed for the workspace — seeds a re-mounted todo strip

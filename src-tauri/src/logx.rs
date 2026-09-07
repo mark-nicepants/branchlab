@@ -61,9 +61,11 @@ pub fn path() -> Option<PathBuf> {
 pub fn log(area: &str, msg: &str) {
     let line = format!("{} [{}] {}\n", timestamp(), area, msg);
     eprint!("{line}");
+    // `File` is unbuffered — write_all is already the syscall that makes the
+    // line visible to `tail -f`; `flush()` on a std File is a no-op, so it
+    // isn't called (this runs under a global lock per ACP tool update).
     if let Some(state) = cell().lock_safe().as_mut() {
         let _ = state.file.write_all(line.as_bytes());
-        let _ = state.file.flush();
     }
 }
 

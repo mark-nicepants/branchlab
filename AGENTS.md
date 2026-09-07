@@ -39,6 +39,24 @@ How the harness works:
 Limitations: filesystem/git/server lifecycle flows still require
 `npm run tauri dev`. The browser harness is for UI/visual verification only.
 
+### UI latency benchmark
+
+The harness doubles as a perf rig. `?stress=100&tokens=300&cadence=16` on the
+harness URL seeds 100 markdown-heavy turn pairs and streams the next reply as
+300 full-block re-sends at token cadence (`src/lib/stress.mock.ts`). To
+measure against a production bundle rather than dev mode:
+
+```bash
+npx vite build --mode browser -c scripts/vite.bench.config.ts   # -> dist-bench/
+npx vite preview -c scripts/vite.bench.config.ts                # :4173
+```
+
+then run `scripts/bench/ui-latency.playwright.js` through the Playwright MCP
+(`browser_run_code_unsafe` with `filename`). It reports, per scenario, long
+tasks and click/keydown event durations for: opening a workspace, sending
+while typing during the stream, and switching My work / Home. Budget: zero
+long tasks (>50 ms) and every interaction painting within one frame.
+
 ## Commands
 
 ```bash
@@ -79,11 +97,15 @@ frontend gate. (`noUncheckedIndexedAccess` is deliberately **off**: turning it o
 produces ~90 errors across 18 files — mostly `grid[ci][ri]`-style board indexing,
 `parts[0]` parser code, and test assertions — so it's a standalone cleanup, not a
 free flip.) ESLint (`eslint.config.js`,
-run by `npm run lint` and in CI) exists purely for what tsc can't see: it enables
-**only** `react-hooks/rules-of-hooks` and `react-hooks/exhaustive-deps`, both as
-errors — no stylistic rules. A handful of effects deliberately narrow their dep
-list and carry an `eslint-disable-next-line react-hooks/exhaustive-deps` with a
-comment saying why; don't add new ones without the same justification. Prettier
+run by `npm run lint` and in CI) exists purely for what tsc can't see: it runs
+`eslint-plugin-react-hooks`'s `recommended` set (rules-of-hooks, exhaustive-deps
+and the React Compiler rules: `set-state-in-effect`, `refs`, `purity`,
+`preserve-manual-memoization`, …) — no stylistic rules. `set-state-in-effect`
+and `refs` are `warn` for now (legacy sites listed by `npm run lint`); fix a
+site with `useEffectEvent`/derived state when you touch it rather than adding
+disables. The **React Compiler** (`babel-plugin-react-compiler` via
+`@rolldown/plugin-babel` in `vite.config.ts`) auto-memoizes components in the
+build; the compiler lint rules flag what makes it bail out. Prettier
 is available (`npm run format` / `format:check`) but is **not** a CI gate. Rust
 style is enforced by `rustfmt` (`max_width = 120`, compact heuristics); run
 `cargo fmt` before committing.
@@ -108,12 +130,15 @@ type-aware, so that costs us nothing.
 - **`src/lib/events.ts` is the only place that calls `listen`.** It is the event
   analogue of `api.ts`: every backend→frontend event gets a typed wrapper here.
   Components/hooks subscribe through it, never with a raw event-name string.
+  The one exception is the chat transcript: its high-frequency deltas travel
+  over a per-workspace **Tauri `Channel`** bound by `chatOpen` (ordered, no
+  global bus, no client-side workspace filtering) — see below.
 - **The backend owns OpenCode — the frontend never talks to it.** The chat
   subsystem (`src-tauri/src/chat/`) drives OpenCode over **ACP** (`opencode acp`,
   stdio JSON-RPC via the `agent-client-protocol` crate; see `src-tauri/src/engine/`),
   normalizes it into a BranchLab domain model, caches it in **SQLite** (`chat.db`,
   independent of the engine so the transcript survives restarts + session
-  compaction/clear), tracks a formal **turn** lifecycle, and pushes `chat:*`
+  compaction/clear), tracks a formal **turn** lifecycle, and pushes `ChatEvent`
   deltas to the UI. The frontend renders those deltas via `useChat` — it holds no
   connection to any engine. (This replaces the old frontend `opencode.ts` SSE.)
 - **Session-driving logic runs for all enabled workspaces regardless of what's
@@ -145,10 +170,29 @@ type-aware, so that costs us nothing.
   `config.rs` (opencode config), `env.rs` (PATH probe), `commands.rs` (IPC surface).
   Put new logic in the matching module.
 - **Adding a chat command/event:** chat IPC lives in `chat/commands.rs` (wrapped
-  in `api.ts` as `chatOpen`/`chatSend`/…) and chat deltas in `chat/events.rs`
-  (wrapped in `events.ts` as `onChat*`). The `useChat` hook seeds once via
-  `chatOpen` then applies deltas — same "events aren't buffered" discipline as
-  `useWorkspaceData`/`resync`.
+  in `api.ts` as `chatOpen`/`chatSend`/…) and chat deltas in `chat/events.rs` as
+  variants of the tagged `ChatEvent` enum (mirrored by the `ChatEvent` union in
+  `types.ts`). They are delivered over the `tauri::ipc::Channel` that
+  `chat_open(workspace_id, on_event)` binds in `ChatSinks` and `chat_close`
+  unbinds; the `emit_*` helpers look the sink up by workspace id, so a
+  workspace that isn't open on screen receives nothing. `chatOpen` binds the
+  channel and returns the snapshot in one round trip, so there is no
+  subscribe-then-seed gap; `useChat` still merges the snapshot *under* any
+  delta that raced in. `workspace:todos` stays a plain event (consumed outside
+  the chat view).
+- **Engine session continuity:** `chat.db` records the ACP session id per
+  conversation; on (re)spawn the engine sends `session/resume` for it unless the
+  reason is "cleared" (fresh context) or the resume fails (fallback to
+  `session/new`). The target is the session that ran the last user/assistant
+  entry (`pick_resume` in `chat/store.rs`), not the newest row: older builds
+  opened an empty session per launch. `resume_target` in `chat/manager.rs`
+  applies the clear rule. The `unstable_*`
+  ACP features enabled in `Cargo.toml` (tool-call names, compaction updates)
+  are client-side hooks only — opencode ≤1.18.29 doesn't send them yet.
+- **Workspace switching** keeps the last 3 `SessionView`s mounted inside React
+  `<Activity>` (`App.tsx`, `MAX_MOUNTED_SESSIONS`), so returning is instant and
+  keeps scroll/expanded state; hidden trees pause their effects, so `useChat`
+  re-opens (and re-seeds) on reveal.
 
 ## Adding a Tauri command (the common task)
 
@@ -260,7 +304,7 @@ same change/PR. The file follows [Keep a Changelog](https://keepachangelog.com/e
 - **Servers are ephemeral:** spawned on demand and reaped after idle timeout;
   never assume a workspace's server is running — start/await health first
   (see `WorkspaceView`).
-- **Node version:** Vite 8 / Vitest 4 require Node 20.19+ or 22.12+ (Node 18 is
+- **Node version:** Vite 8 / Vitest 5 require Node 22.12+ (Vitest 5 dropped Node 20; Node 18/20 are
   unsupported — the build/test commands will fail on it). If `node -v` shows 18,
   use a newer Node (e.g. Homebrew `node@22`) on your `PATH`.
 

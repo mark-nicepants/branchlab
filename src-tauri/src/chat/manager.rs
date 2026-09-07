@@ -64,6 +64,11 @@ struct LiveTurn {
     /// Last time the live blocks were flushed to the store (throttled so token
     /// deltas don't hammer SQLite). `None` until the first flush.
     last_persist: Option<std::time::Instant>,
+    /// Last time a token-append was pushed to the UI (block-level updates
+    /// always go out immediately). `pending_emit` is the block index whose
+    /// newest state was throttled and not yet emitted.
+    last_emit: Option<std::time::Instant>,
+    pending_emit: Option<usize>,
 }
 
 struct ConvState {
@@ -283,6 +288,8 @@ impl ChatManager {
             started_at: now,
             streaming: false,
             last_persist: None,
+            last_emit: None,
+            pending_emit: None,
         });
 
         let inputs = build_inputs(&sent, &attachments);
@@ -526,9 +533,23 @@ impl ChatManager {
         // boot there. SetupManager re-enters via ensure_engine once the
         // worktree checkout lands.
         if conv.engine.is_none() && conv.cwd.exists() {
-            crate::logf!("chat", "spawn engine ws={workspace_id} cwd={}", conv.cwd.display());
-            let handle =
-                acp_engine::spawn_engine(workspace_id.to_string(), conv.cwd.clone(), self.inner.event_tx.clone());
+            // Continue the ACP session that ran the last message (same
+            // server-side context) unless the user asked for a clear — a fresh
+            // context is the point there.
+            let recorded = self.inner.db.lock_safe().resume_candidate(&conv.conversation_id)?;
+            let resume = resume_target(conv.pending_reason, recorded);
+            crate::logf!(
+                "chat",
+                "spawn engine ws={workspace_id} cwd={} reason={:?} resume={resume:?}",
+                conv.cwd.display(),
+                conv.pending_reason
+            );
+            let handle = acp_engine::spawn_engine(
+                workspace_id.to_string(),
+                conv.cwd.clone(),
+                resume,
+                self.inner.event_tx.clone(),
+            );
             conv.engine = Some(handle);
             conv.ready = false;
         }
@@ -844,6 +865,12 @@ impl Inner {
                     &options,
                 );
             }
+            EngineEvent::Notice(text) => {
+                let conv_id = self.convs.lock_safe().get(ws).map(|c| c.conversation_id.clone());
+                if let Some(cid) = conv_id {
+                    self.push_system(ws, &cid, SystemKind::Info, text);
+                }
+            }
             EngineEvent::Error(e) => {
                 crate::logf!("chat", "engine error ws={ws}: {e}");
                 self.finish_turn(ws, StopKind::Error(e), None);
@@ -866,25 +893,43 @@ impl Inner {
         let Some(conv) = convs.get_mut(ws) else { return };
 
         // Block-producing updates fold into the live turn via the assembler.
+        // The SQLite flush is decided here but performed after `convs` is
+        // released (see below), so a click on Stop / a config change doesn't
+        // queue behind the write.
+        let mut flush: Option<Entry> = None;
         if conv.current.is_some() {
             if let Some(delta) = conv.assembler.apply(&update) {
                 if let Some(cur) = &mut conv.current {
                     let seq = cur.seq;
                     let started = !cur.streaming;
                     cur.streaming = true;
+                    let block_level = delta.text_append.is_none();
                     // Every block event carries the FULL authoritative block —
                     // the frontend upserts by blockId, so delivery glitches
                     // (a duplicated, reordered, or dropped event) can never
                     // corrupt the rendered text the way incremental appends
-                    // could (§thought-doubling). Costs re-sending the growing
-                    // string per chunk; localhost IPC absorbs that fine.
+                    // could (§thought-doubling). Re-sending the growing string
+                    // per token is O(n²) bytes per turn, so token appends are
+                    // throttled to ~30 emits/s per block; block-level updates
+                    // (new block, status/tool change) go out immediately, and
+                    // a block change first flushes the previous block's
+                    // throttled state. Turn end re-sends the whole entry.
+                    if let Some(prev) = cur.pending_emit.take().filter(|&i| i != delta.index) {
+                        events::emit_block(&self.app, ws, seq, &conv.assembler.blocks[prev]);
+                    }
                     let full = &conv.assembler.blocks[delta.index];
+                    let emit_due = cur.last_emit.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(33));
+                    if block_level || emit_due {
+                        cur.last_emit = Some(std::time::Instant::now());
+                        cur.pending_emit = None;
+                        events::emit_block(&self.app, ws, seq, full);
+                    } else {
+                        cur.pending_emit = Some(delta.index);
+                    }
                     // opencode surfaces the plan/todo list as a `todowrite` tool
                     // call (not an ACP `Plan`), so drive the composer's TodoButton
                     // from the tool's `todos` input (§NOTES).
-                    let todos = todos_from_block(full);
-                    events::emit_block(&self.app, ws, seq, full);
-                    if let Some(todos) = todos {
+                    if let Some(todos) = todos_from_block(full) {
                         crate::logf!("chat", "todos from tool ws={ws} n={}", todos.len());
                         events::emit_todos(&self.app, ws, &todos);
                         conv.todos = todos;
@@ -901,11 +946,10 @@ impl Inner {
                     // immediately; token appends throttled) so a snapshot taken
                     // mid-turn — switching workspaces, app restart — carries the
                     // in-progress work instead of an empty entry.
-                    let block_level = delta.text_append.is_none();
                     let due = cur.last_persist.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400));
                     if block_level || due {
                         cur.last_persist = Some(std::time::Instant::now());
-                        let entry = Entry::Assistant(AssistantEntry {
+                        flush = Some(Entry::Assistant(AssistantEntry {
                             seq: cur.seq,
                             entry_id: cur.entry_id.clone(),
                             status: TurnStatus::Streaming,
@@ -915,13 +959,19 @@ impl Inner {
                             usage: None, // usage arrives only at turn end
                             started_at: cur.started_at,
                             ended_at: None,
-                        });
-                        let db = self.db.lock_safe();
-                        if let Err(e) = db.update_entry(&entry) {
-                            crate::logf!("chat", "streaming flush FAILED ws={ws} seq={}: {e}", cur.seq);
-                        }
+                        }));
                     }
                 }
+            }
+        }
+        if let Some(entry) = flush {
+            // Take `db` BEFORE releasing `convs` (the convs→db order every
+            // other path uses): a concurrent finish_turn then can't slip its
+            // terminal write in ahead of this stale streaming snapshot.
+            let db = self.db.lock_safe();
+            drop(convs);
+            if let Err(e) = db.update_entry(&entry) {
+                crate::logf!("chat", "streaming flush FAILED ws={ws} seq={}: {e}", entry.seq());
             }
         }
     }
@@ -996,6 +1046,17 @@ fn release_for(has_held: bool, has_engine: bool) -> Release {
         (false, _) => Release::Nothing,
         (true, true) => Release::Deliver,
         (true, false) => Release::Fail,
+    }
+}
+
+/// Which recorded ACP session the next engine spawn should `session/resume`.
+/// A clear wants fresh context, so it always opens a new session; every other
+/// reason (app relaunch, engine reap, compaction — opencode's `/compact`
+/// keeps the same session id) continues the recorded one.
+fn resume_target(reason: SessionReason, recorded: Option<String>) -> Option<String> {
+    match reason {
+        SessionReason::Cleared => None,
+        _ => recorded,
     }
 }
 
@@ -1088,13 +1149,17 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
     Some((mime, data.to_string()))
 }
 
-/// Extract a todo list from a tool block that carries a `todos` array in its
-/// input (opencode's `todowrite`). Keyed on the input shape, not the tool name,
-/// since ACP reports it as `ToolKind::Other` with an engine-chosen title.
+/// Extract a todo list from opencode's `todowrite` tool call. Matched by the
+/// tool name when the agent sends one (ACP's programmatic name), else by the
+/// input shape (a `todos` array) — ACP otherwise reports it as `ToolKind::Other`
+/// with an engine-chosen title.
 fn todos_from_block(b: &Block) -> Option<Vec<events::Todo>> {
     let Block::Tool(t) = b else {
         return None;
     };
+    if t.name != "todowrite" && t.input.get("todos").is_none() {
+        return None;
+    }
     let arr = t.input.get("todos")?.as_array()?;
     let todos = arr
         .iter()
@@ -1146,6 +1211,8 @@ mod tests {
             started_at: 1_000,
             streaming: true,
             last_persist: None,
+            last_emit: None,
+            pending_emit: None,
         });
     }
 
@@ -1294,6 +1361,17 @@ mod tests {
         assert_eq!(closed.summary, assistant(&closed.entry).summary, "one summary, not two");
         assert!(closed.summary.collapsed);
         assert_eq!(closed.summary.step_count, 1, "the tool call is a step");
+    }
+
+    // ── resume_target(): which ACP session the next spawn continues ─────────
+
+    #[test]
+    fn a_clear_never_resumes_but_reloads_and_compactions_do() {
+        let rec = || Some("acp-1".to_string());
+        assert_eq!(resume_target(SessionReason::Cleared, rec()), None);
+        assert_eq!(resume_target(SessionReason::Reloaded, rec()).as_deref(), Some("acp-1"));
+        assert_eq!(resume_target(SessionReason::Compacted, rec()).as_deref(), Some("acp-1"));
+        assert_eq!(resume_target(SessionReason::Started, None), None);
     }
 
     // ── reset_for_restart(): tearing the engine down ────────────────────────

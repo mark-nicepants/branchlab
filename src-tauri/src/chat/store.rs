@@ -166,6 +166,34 @@ impl ChatDb {
             .map_err(|e| e.to_string())
     }
 
+    /// The ACP session worth resuming for a conversation: the one that was live
+    /// when the last user/assistant entry was written (see `pick_resume`), not
+    /// merely the newest row — older builds opened a fresh, empty engine
+    /// session on every launch, so `active_engine_session` often points at a
+    /// session that never saw a message.
+    pub fn resume_candidate(&self, conversation_id: &str) -> Result<Option<String>, String> {
+        let last_msg_at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(created_at) FROM entries WHERE conversation_id = ?1 AND kind IN ('user', 'assistant')",
+                params![conversation_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT acp_session_id, reason, started_at FROM engine_sessions WHERE conversation_id = ?1 ORDER BY started_at DESC, id DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![conversation_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(pick_resume(&rows, last_msg_at))
+    }
+
     /// Whether a conversation has ever had an engine session (drives the
     /// Started-vs-Reloaded divider for a conversation loaded from disk).
     pub fn has_engine_sessions(&self, conversation_id: &str) -> Result<bool, String> {
@@ -201,11 +229,11 @@ impl ChatDb {
     pub fn update_entry(&self, entry: &Entry) -> Result<(), String> {
         let (kind, status, origin, _created) = entry_columns(entry);
         let data = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+        // Runs every ~400 ms per streaming turn — the cached statement skips
+        // re-parsing the SQL each time.
         self.conn
-            .execute(
-                "UPDATE entries SET kind = ?2, status = ?3, origin = ?4, data = ?5 WHERE entry_id = ?1",
-                params![entry.entry_id(), kind, status, origin, data],
-            )
+            .prepare_cached("UPDATE entries SET kind = ?2, status = ?3, origin = ?4, data = ?5 WHERE entry_id = ?1")
+            .and_then(|mut st| st.execute(params![entry.entry_id(), kind, status, origin, data]))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -284,6 +312,22 @@ impl ChatDb {
 
 /// The serde-derived wire string of a unit enum variant (the same string the
 /// entry's JSON blob uses, so the queryable columns can never drift from it).
+/// Pick the session to resume from engine-session rows `(acp_session_id,
+/// reason, started_at)` sorted newest first, given when the last real message
+/// was written. Rules: no messages → nothing to resume; the newest session was
+/// a "cleared" opened after the last message → the user wants fresh context;
+/// otherwise the newest session that started before the last message ran it.
+/// If every row started after the last message (the turn was queued before the
+/// first engine came up), the oldest session is the one that ran it.
+fn pick_resume(rows: &[(String, String, i64)], last_msg_at: Option<i64>) -> Option<String> {
+    let last = last_msg_at?;
+    let newest = rows.first()?;
+    if newest.1 == "cleared" && newest.2 > last {
+        return None;
+    }
+    rows.iter().find(|r| r.2 <= last).or(rows.last()).map(|r| r.0.clone())
+}
+
 fn enum_str<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|s| s.as_str().map(str::to_string)).unwrap_or_default()
 }
@@ -490,5 +534,26 @@ mod tests {
             assert_eq!(entries[0].entry_id(), "u1");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_resume_prefers_the_session_that_ran_the_last_message() {
+        let r = |id: &str, reason: &str, at: i64| (id.to_string(), reason.to_string(), at);
+        // Legacy shape: real turn in s1, then three empty relaunch sessions.
+        let rows =
+            vec![r("s4", "reloaded", 400), r("s3", "reloaded", 300), r("s2", "reloaded", 200), r("s1", "started", 100)];
+        assert_eq!(pick_resume(&rows, Some(150)).as_deref(), Some("s1"));
+        // Message after the newest session → that session ran it.
+        assert_eq!(pick_resume(&rows, Some(450)).as_deref(), Some("s4"));
+        // No messages yet → nothing to resume.
+        assert_eq!(pick_resume(&rows, None), None);
+        // Cleared after the last message → honor the clear.
+        let cleared = vec![r("s2", "cleared", 200), r("s1", "started", 100)];
+        assert_eq!(pick_resume(&cleared, Some(150)), None);
+        // Cleared, then a message in the new session → resume it.
+        assert_eq!(pick_resume(&cleared, Some(250)).as_deref(), Some("s2"));
+        // Turn queued before the first engine came up → the oldest ran it.
+        let held = vec![r("s2", "reloaded", 300), r("s1", "started", 200)];
+        assert_eq!(pick_resume(&held, Some(100)).as_deref(), Some("s1"));
     }
 }

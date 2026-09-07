@@ -222,9 +222,15 @@ fn map_status(s: acp::ToolCallStatus) -> ToolStatus {
     }
 }
 
-/// Map ACP's coarse `ToolKind` to our tool name. The name drives the collapse
-/// summary (edit/bash detection) and the frontend's per-tool label.
-fn tool_name(kind: &acp::ToolKind, raw_input: Option<&serde_json::Value>, title: &str) -> String {
+/// Our tool name: the agent's programmatic name when it sends one (ACP's
+/// unstable `ToolCall.name` — opencode doesn't yet), else derived from the
+/// coarse `ToolKind` + raw input. The name drives the collapse summary
+/// (edit/bash detection) and the frontend's per-tool label.
+fn tool_name(tc: &acp::ToolCall) -> String {
+    if let Some(name) = tc.name.as_deref().filter(|n| !n.trim().is_empty()) {
+        return name.to_string();
+    }
+    let (kind, raw_input, title) = (&tc.kind, tc.raw_input.as_ref(), tc.title.as_str());
     let base = match kind {
         acp::ToolKind::Read => "read",
         acp::ToolKind::Edit => "edit",
@@ -274,7 +280,7 @@ fn tool_block(tc: &acp::ToolCall, times: (i64, Option<i64>)) -> ToolBlock {
     ToolBlock {
         block_id: format!("tool-{call_id}"),
         call_id,
-        name: tool_name(&tc.kind, tc.raw_input.as_ref(), &tc.title),
+        name: tool_name(tc),
         title: (!tc.title.is_empty()).then(|| tc.title.clone()),
         status: map_status(tc.status),
         input: tc.raw_input.clone().unwrap_or(serde_json::Value::Null),
@@ -448,6 +454,19 @@ mod tests {
             }
             _ => panic!("expected tool block"),
         }
+    }
+
+    #[test]
+    fn programmatic_tool_name_wins_over_kind_heuristic() {
+        let mut a = TurnAssembler::new();
+        let call = acp::ToolCall::new("c1", "Update todos").kind(acp::ToolKind::Other).name("todowrite");
+        let d = a.apply(&acp::SessionUpdate::ToolCall(call)).unwrap();
+        let Block::Tool(t) = &a.blocks[d.index] else { panic!("expected tool block") };
+        assert_eq!(t.name, "todowrite");
+        // Without a name the heuristic still applies (first word of the title).
+        let d = a.apply(&acp::SessionUpdate::ToolCall(acp::ToolCall::new("c2", "Grep pattern"))).unwrap();
+        let Block::Tool(t) = &a.blocks[d.index] else { panic!("expected tool block") };
+        assert_eq!(t.name, "grep");
     }
 
     #[test]

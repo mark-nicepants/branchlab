@@ -4,6 +4,10 @@ export interface ToolStatus {
   found: boolean;
   path: string | null;
   version: string | null;
+  /** Minimum version BranchLab wants (opencode only). */
+  required: string | null;
+  /** `version` is known and older than `required`. */
+  outdated: boolean;
 }
 
 export interface EnvReport {
@@ -561,7 +565,7 @@ export interface ChatSnapshot {
   commands: ChatCommand[];
 }
 
-// ── chat:* event payloads (see src/lib/events.ts) ──
+// ── chat:* delta payloads (delivered over the `chatOpen` channel, see api.ts) ──
 
 export interface ChatEntryEvent {
   workspaceId: string;
@@ -626,6 +630,18 @@ export interface ChatCommandsEvent {
   workspaceId: string;
   commands: ChatCommand[];
 }
+
+/** One delta over the per-workspace chat channel bound by `chatOpen` (Rust
+ *  `chat::events::ChatEvent`, tagged on `type`). */
+export type ChatEvent =
+  | ({ type: "entry" } & ChatEntryEvent)
+  | ({ type: "block" } & ChatBlockEvent)
+  | ({ type: "turn" } & ChatTurnEvent)
+  | ({ type: "permission" } & ChatPermissionEvent)
+  | ({ type: "config" } & ChatConfigEvent)
+  | ({ type: "reset" } & ChatResetEvent)
+  | ({ type: "context" } & ChatContextEvent)
+  | ({ type: "commands" } & ChatCommandsEvent);
 
 /** Runtime MCP + LSP status for a workspace (supplemental `opencode serve`). */
 export interface ToolsStatus {
@@ -776,13 +792,5 @@ export interface EventPayloads {
   "github:accounts": AccountsPayload;
   "github:review_inbox": ReviewInboxPayload;
   "github:login": GitHubLoginEvent;
-  "chat:entry": ChatEntryEvent;
-  "chat:block": ChatBlockEvent;
-  "chat:turn": ChatTurnEvent;
-  "chat:permission": ChatPermissionEvent;
-  "chat:config": ChatConfigEvent;
-  "chat:reset": ChatResetEvent;
-  "chat:context": ChatContextEvent;
-  "chat:commands": ChatCommandsEvent;
   "tasks:changed": BoardSnapshot;
 }

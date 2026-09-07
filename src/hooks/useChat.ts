@@ -1,33 +1,23 @@
 // The chat store hook — a thin view over the Rust chat layer.
 //
-// Seeds from `chatOpen` (a one-time snapshot, since Tauri events aren't
-// buffered — same discipline as useWorkspaceData's snapshot seed) and applies
-// `chat:*` deltas into a normalized per-seq map. All transcript state lives in
-// the Rust backend + SQLite; this is just the rendered projection, so switching
-// workspaces reloads instantly from cache and survives restarts.
+// `chatOpen` binds a per-workspace delta channel and returns the snapshot in
+// one round trip; the deltas are applied into a normalized per-seq map. All
+// transcript state lives in the Rust backend + SQLite; this is just the
+// rendered projection, so switching workspaces reloads instantly from cache
+// and survives restarts.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   chatAbort,
   chatAnswerPermission,
+  chatClose,
   chatHistory,
   chatNewSession,
   chatOpen,
   chatSend,
   chatSetConfig,
 } from "../lib/api";
-import {
-  listenAll,
-  onChatBlock,
-  onChatCommands,
-  onChatConfig,
-  onChatContext,
-  onChatEntry,
-  onChatPermission,
-  onChatReset,
-  onChatTurn,
-} from "../lib/events";
 import {
   applyChatEvent,
   chatBusy,
@@ -38,6 +28,7 @@ import {
 import type {
   ChatAttachment,
   ChatCommand,
+  ChatEvent,
   ChatPermissionEvent,
   ConfigOption,
   ContextInfo,
@@ -53,9 +44,9 @@ export interface ChatStore {
   permissions: ChatPermissionEvent[];
   hasMore: boolean;
   loading: boolean;
-  /** True once the delta event listeners are attached. A programmatic send
-   *  before this can lose its entry events (listen() is async), leaving the
-   *  transcript blank until the next reload — gate auto-sends on it. */
+  /** True once `chatOpen` resolved: the delta channel is bound and the
+   *  snapshot applied. A programmatic send before this could land on a
+   *  workspace with no sink yet — gate auto-sends on it. */
   ready: boolean;
   /** True while the newest assistant turn is still running. */
   busy: boolean;
@@ -84,24 +75,18 @@ export function useChat(workspaceId: string): ChatStore {
   const [hasMore, setHasMore] = useState(false);
   const [oldestSeq, setOldestSeq] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
-  const [subscribed, setSubscribed] = useState(false);
+  const [ready, setReady] = useState(false);
 
-  // Subscribe to deltas first, then seed from the snapshot once the listeners
-  // are live — the reverse order drops any delta landing in the gap (a lost
-  // terminal `chat:turn` would leave `busy` stuck). Same "pull once, push
-  // forever" discipline as useWorkspaceData.
+  // `chatOpen` binds the delta channel and returns the snapshot in one round
+  // trip (the backend binds before it reads), so nothing can land in a gap.
+  // Same "pull once, push forever" discipline as useWorkspaceData.
   useEffect(() => {
     setState(EMPTY_CHAT_STATE);
     setContext(null);
     setPermissions([]);
-    setSubscribed(false);
+    setReady(false);
     setLoading(true);
-
-    const mine =
-      <T extends { workspaceId: string }>(cb: (p: T) => void) =>
-      (p: T) => {
-        if (p.workspaceId === workspaceId) cb(p);
-      };
+    let disposed = false;
 
     const apply = (e: ChatStateEvent) => setState((s) => applyChatEvent(s, e));
 
@@ -111,62 +96,64 @@ export function useChat(workspaceId: string): ChatStore {
     const seed = async () => {
       setLoading(true);
       try {
-        const snap = await chatOpen(workspaceId);
-        if (subs.disposed) return;
+        const snap = await chatOpen(workspaceId, onEvent);
+        if (disposed) return;
         apply({ kind: "seed", entries: snap.entries });
         setConfig(snap.config);
         setCommands(snap.commands ?? []);
         setHasMore(snap.hasMore);
         setOldestSeq(snap.entries[0]?.seq ?? null);
+        setReady(true);
       } catch {
         /* backend not ready / no conversation yet */
       } finally {
-        if (!subs.disposed) setLoading(false);
+        if (!disposed) setLoading(false);
       }
     };
 
-    const subs = listenAll(
-      onChatEntry(mine((p) => apply({ kind: "entry", entry: p.entry }))),
-      onChatBlock(
-        mine((p) =>
-          apply({ kind: "block", entrySeq: p.entrySeq, block: p.block }),
-        ),
-      ),
-      onChatTurn(
-        mine(({ workspaceId: _w, ...turn }) =>
-          apply({ kind: "turn", ...turn }),
-        ),
-      ),
-      onChatConfig(mine((p) => setConfig(p.options))),
-      onChatContext(mine((p) => setContext({ used: p.used, max: p.max }))),
-      onChatCommands(mine((p) => setCommands(p.commands))),
-      onChatPermission(
-        mine((p) =>
+    const onEvent = (e: ChatEvent) => {
+      if (disposed) return;
+      switch (e.type) {
+        case "entry":
+          apply({ kind: "entry", entry: e.entry });
+          break;
+        case "block":
+          apply({ kind: "block", entrySeq: e.entrySeq, block: e.block });
+          break;
+        case "turn": {
+          const { type: _t, workspaceId: _w, ...turn } = e;
+          apply({ kind: "turn", ...turn });
+          break;
+        }
+        case "config":
+          setConfig(e.options);
+          break;
+        case "context":
+          setContext({ used: e.used, max: e.max });
+          break;
+        case "commands":
+          setCommands(e.commands);
+          break;
+        case "permission":
           setPermissions((prev) =>
-            prev.some((x) => x.requestId === p.requestId) ? prev : [...prev, p],
-          ),
-        ),
-      ),
-      onChatReset(
-        mine(() => {
+            prev.some((x) => x.requestId === e.requestId) ? prev : [...prev, e],
+          );
+          break;
+        case "reset":
           // Conversation replaced (compacted/cleared): drop local state so the
           // reseed doesn't merge stale entries back in.
           apply({ kind: "reset" });
           setPermissions([]);
           void seed();
-        }),
-      ),
-    );
+          break;
+      }
+    };
 
-    // listen() registration is async; seed only once every subscription is
-    // live (`ready` also lets callers safely fire programmatic sends).
-    void subs.ready.then((live) => {
-      if (!live) return;
-      setSubscribed(true);
-      void seed();
-    });
-
-    return subs.dispose;
+    void seed();
+    return () => {
+      disposed = true;
+      void chatClose(workspaceId);
+    };
   }, [workspaceId]);
 
   const entries = useMemo(() => chatEntries(state), [state]);
@@ -233,7 +220,7 @@ export function useChat(workspaceId: string): ChatStore {
     permissions,
     hasMore,
     loading,
-    ready: subscribed,
+    ready,
     busy,
     send,
     abort,

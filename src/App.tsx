@@ -1,17 +1,20 @@
 import { cn } from "@/lib/utils";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
-import { PanelLeft, Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Loader2, PanelLeft, Search } from "lucide-react";
+import {
+  Activity,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { HomeScreen } from "./components/home/HomeScreen";
-import { CreateFromPrModal } from "./components/CreateFromPrModal";
-import { NewWorkspaceModal } from "./components/NewWorkspaceModal";
-import { Onboarding } from "./components/Onboarding";
-import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { SessionView } from "./components/session/SessionView";
-import { SettingsScreen } from "./components/settings/SettingsScreen";
-import { MyWorkScreen } from "./components/mywork/MyWorkScreen";
 import { SessionsSidebar } from "./components/shell/SessionsSidebar";
 import { useAppRouter } from "./hooks/useAppRouter";
 import { Button } from "./components/ui/button";
@@ -37,17 +40,63 @@ import {
   renameWorkspace,
   taskStart,
 } from "./lib/api";
+import { promptOpencodeUpdate } from "./lib/opencodeUpdate";
 import {
   type EnvReport,
+  type NotifyPayload,
   type ProjectView,
   type Task,
   type Workspace,
 } from "./lib/types";
 
+/** Session trees kept mounted (hidden via `<Activity>`) after navigating
+ *  away, so switching back restores scroll, expanded steps and loaded diffs
+ *  instantly. Capped: hidden trees still process their state updates (at low
+ *  priority) and hold their DOM, so every extra one is idle CPU + memory. */
+const MAX_MOUNTED_SESSIONS = 3;
+
+// Screens and dialogs that sit behind a click load on demand so the startup
+// chunk carries only the shell and the chat hot path. Named exports need the
+// `{ default }` shim; type-only imports of these modules elsewhere are erased
+// and don't pull them back into the main chunk.
+const CreateFromPrModal = lazy(() =>
+  import("./components/CreateFromPrModal").then((m) => ({
+    default: m.CreateFromPrModal,
+  })),
+);
+const NewWorkspaceModal = lazy(() =>
+  import("./components/NewWorkspaceModal").then((m) => ({
+    default: m.NewWorkspaceModal,
+  })),
+);
+const Onboarding = lazy(() =>
+  import("./components/Onboarding").then((m) => ({ default: m.Onboarding })),
+);
+const ProjectSettingsDialog = lazy(() =>
+  import("./components/ProjectSettingsDialog").then((m) => ({
+    default: m.ProjectSettingsDialog,
+  })),
+);
+const SettingsScreen = lazy(() =>
+  import("./components/settings/SettingsScreen").then((m) => ({
+    default: m.SettingsScreen,
+  })),
+);
+const MyWorkScreen = lazy(() =>
+  import("./components/mywork/MyWorkScreen").then((m) => ({
+    default: m.MyWorkScreen,
+  })),
+);
+
 type Phase =
   | { kind: "loading" }
   | { kind: "ready"; env: EnvReport }
   | { kind: "blocked"; env: EnvReport };
+
+const phaseOf = (env: EnvReport): Phase => ({
+  kind: env.opencode.found ? "ready" : "blocked",
+  env,
+});
 
 /** Full-screen fallback for a crashed main view. The first "Reload" resets
  *  the boundary in place; if the screen crashes again, the state itself is
@@ -109,7 +158,13 @@ function App() {
     setRechecking(true);
     try {
       const env = await probeEnvironment();
-      setPhase({ kind: env.opencode.found ? "ready" : "blocked", env });
+      setPhase(phaseOf(env));
+      // Re-probe (not `check` itself — a self-referencing callback defeats the
+      // compiler's memoization) so the prompt disappears once upgraded.
+      promptOpencodeUpdate(
+        env,
+        () => void probeEnvironment().then((next) => setPhase(phaseOf(next))),
+      );
     } finally {
       setRechecking(false);
     }
@@ -159,32 +214,46 @@ function App() {
   // The puppeteer's tap on the shoulder: a linked task finished a turn and
   // its card moved to the review column. Suppressed while that session is
   // already on screen; the stable toast id makes re-delivery replace instead
-  // of stack; refs keep the subscription stable across renders (a `router`
-  // dep would churn it every render — its object identity isn't stable —
-  // and overlapping subscriptions double the toast).
-  const onScreenSessionRef = useRef<string | null>(null);
-  onScreenSessionRef.current = view === "session" ? selectedId : null;
-  const openSessionByIdRef = useRef(router.openSession);
-  openSessionByIdRef.current = router.openSession;
+  // of stack. An effect event reads the latest view/router without making
+  // them deps (a `router` dep would churn the subscription every render — its
+  // object identity isn't stable — and overlapping subscriptions double the
+  // toast).
+  const notifyTaskReview = useEffectEvent((p: NotifyPayload) => {
+    if (view === "session" && selectedId === p.workspaceId) return;
+    toast(`Ready for review: ${p.taskTitle ?? "task"}`, {
+      id: `task-review-${p.workspaceId}`,
+      action: {
+        label: "Open session",
+        onClick: () => router.openSession(p.workspaceId),
+      },
+    });
+  });
   useEffect(() => {
     const unlisten = onWorkspaceNotify((p) => {
-      if (p.kind !== "task_review") return;
-      if (onScreenSessionRef.current === p.workspaceId) return;
-      toast(`Ready for review: ${p.taskTitle ?? "task"}`, {
-        id: `task-review-${p.workspaceId}`,
-        action: {
-          label: "Open session",
-          onClick: () => openSessionByIdRef.current(p.workspaceId),
-        },
-      });
+      if (p.kind === "task_review") notifyTaskReview(p);
     });
     return () => void unlisten.then((f) => f());
   }, []);
 
   const selected = selectedId ? (workspaceById.get(selectedId) ?? null) : null;
-  const selectedProject = selected
-    ? (projectById.get(selected.project_id) ?? null)
-    : null;
+
+  // LRU of recently visited session ids, most recent first (see
+  // MAX_MOUNTED_SESSIONS). Updated during render — the documented pattern for
+  // state derived from props — so the current session is always in the list
+  // by the time it commits. Deleted workspaces drop out at render time.
+  const [recentIds, setRecentIds] = useState<string[]>([]);
+  if (view === "session" && selected && recentIds[0] !== selected.id) {
+    setRecentIds(
+      [selected.id, ...recentIds.filter((id) => id !== selected.id)].slice(
+        0,
+        MAX_MOUNTED_SESSIONS,
+      ),
+    );
+  }
+  const mountedSessions = recentIds.flatMap((id) => {
+    const w = workspaceById.get(id);
+    return w ? [w] : [];
+  });
 
   // The backend supervisor keeps the active (and all autofix-enabled) servers
   // warm now — no frontend heartbeat needed.
@@ -214,52 +283,53 @@ function App() {
     [addWorkspace, openSession, refreshProjects],
   );
 
-  const createSession = useCallback(
-    async (projectId: string, base: string | undefined, prompt: string) => {
+  /** Every creation path awaits a registry write + git spawn (PRs add a
+   *  GitHub round trip) before there is a workspace to navigate to, so the
+   *  click is acknowledged synchronously with a loading toast; success
+   *  replaces it with the navigation itself, failure with the error. */
+  const createAndOpen = useCallback(
+    async (pending: string, failed: string, make: () => Promise<Workspace>) => {
+      const id = toast.loading(pending);
       try {
-        const ws = await createWorkspace(projectId, base, prompt || undefined);
-        openNewWorkspace(ws);
+        openNewWorkspace(await make());
+        toast.dismiss(id);
       } catch (e) {
-        toast.error("Could not create session", { description: String(e) });
+        toast.error(failed, { id, description: String(e) });
       }
     },
     [openNewWorkspace],
+  );
+
+  const createSession = useCallback(
+    (projectId: string, base: string | undefined, prompt: string) =>
+      createAndOpen("Creating session…", "Could not create session", () =>
+        createWorkspace(projectId, base, prompt || undefined),
+      ),
+    [createAndOpen],
   );
 
   const quickCreate = useCallback(
-    async (project: ProjectView) => {
-      try {
-        const ws = await createWorkspace(project.id);
-        openNewWorkspace(ws);
-      } catch (e) {
-        toast.error("Could not create session", { description: String(e) });
-      }
-    },
-    [openNewWorkspace],
+    (project: ProjectView) =>
+      createAndOpen("Creating session…", "Could not create session", () =>
+        createWorkspace(project.id),
+      ),
+    [createAndOpen],
   );
 
   const checkoutPr = useCallback(
-    async (projectId: string, prNumber: number) => {
-      try {
-        const ws = await createWorkspaceFromPr(projectId, prNumber);
-        openNewWorkspace(ws);
-      } catch (e) {
-        toast.error("Could not check out PR", { description: String(e) });
-      }
-    },
-    [openNewWorkspace],
+    (projectId: string, prNumber: number) =>
+      createAndOpen("Checking out PR…", "Could not check out PR", () =>
+        createWorkspaceFromPr(projectId, prNumber),
+      ),
+    [createAndOpen],
   );
 
   const newQuickChat = useCallback(
-    async (prompt?: string) => {
-      try {
-        const ws = await createQuickChat(prompt);
-        openNewWorkspace(ws);
-      } catch (e) {
-        toast.error("Could not start quick chat", { description: String(e) });
-      }
-    },
-    [openNewWorkspace],
+    (prompt?: string) =>
+      createAndOpen("Starting quick chat…", "Could not start quick chat", () =>
+        createQuickChat(prompt),
+      ),
+    [createAndOpen],
   );
 
   /** "Start session" on a board card: spawn a workspace (or quick chat when
@@ -267,17 +337,14 @@ function App() {
    *  back so the card auto-tracks the session's lifecycle. The prompt carries
    *  a structured context block so the agent can see every task property. */
   const startTaskSession = useCallback(
-    async (task: Task) => {
-      try {
-        // Backend path for all tasks: builds the prompt, creates a worktree
-        // workspace (or a quick chat when the task has no project), names it
-        // "#N <title>", links the card, and holds delivery until ready.
-        openNewWorkspace(await taskStart(task.id));
-      } catch (e) {
-        toast.error("Could not start session", { description: String(e) });
-      }
-    },
-    [openNewWorkspace],
+    (task: Task) =>
+      // Backend path for all tasks: builds the prompt, creates a worktree
+      // workspace (or a quick chat when the task has no project), names it
+      // "#N <title>", links the card, and holds delivery until ready.
+      createAndOpen("Starting session…", "Could not start session", () =>
+        taskStart(task.id),
+      ),
+    [createAndOpen],
   );
 
   const removeQuickChat = useCallback(
@@ -318,12 +385,20 @@ function App() {
     newProject: () => void pickProject(),
   });
 
+  // Settings mounts on first open rather than at launch so its chunk isn't
+  // fetched until needed, and stays mounted afterwards so the dialog's close
+  // animation survives (a bare `settingsTab !== null &&` would cut it).
+  const [settingsMounted, setSettingsMounted] = useState(false);
+  if (settingsTab !== null && !settingsMounted) setSettingsMounted(true);
+
   // While the env probe is in flight ("loading") the full shell renders
   // optimistically — projects come from the registry, no engine needed. The
   // blocked screen appears only if the probe actually finds opencode missing.
   if (phase.kind === "blocked") {
     return (
-      <Onboarding env={phase.env} onRecheck={check} rechecking={rechecking} />
+      <Suspense fallback={null}>
+        <Onboarding env={phase.env} onRecheck={check} rechecking={rechecking} />
+      </Suspense>
     );
   }
 
@@ -379,96 +454,126 @@ function App() {
             <ErrorBoundary
               fallback={(_e, reset) => <ScreenErrorFallback reset={reset} />}
             >
-              {view === "session" && selected ? (
-                <SessionView
-                  key={selected.id}
-                  workspace={selected}
-                  project={selectedProject}
-                  onRenamed={onRenamed}
-                  sidebarCollapsed={sidebarCollapsed}
-                  onManageModels={() => router.openSettings("models")}
-                  onDeleteWorkspace={(id) => void deleteWorkspaceFromChat(id)}
-                  onOpenTask={(taskId) => {
-                    setFocusTaskId(taskId);
-                    router.navigate("my-work");
-                  }}
-                />
-              ) : view === "search" ? (
-                <SearchScreen onSelect={openSession} />
-              ) : view === "my-work" ? (
-                <MyWorkScreen
-                  onOpenSession={(id) => router.openSession(id)}
-                  onStartTask={(task) => void startTaskSession(task)}
-                  onCleanupWorkspace={(id) => void deleteWorkspaceFromChat(id)}
-                  focusTaskId={focusTaskId}
-                  onFocusTaskHandled={() => setFocusTaskId(null)}
-                />
-              ) : (
-                <HomeScreen
-                  onCreateSession={(pid, base, prompt) =>
-                    void createSession(pid, base, prompt)
-                  }
-                  onQuickChat={(prompt) => void newQuickChat(prompt)}
-                  onAddProject={() => void pickProject()}
-                  onCheckoutPr={(pid, prNumber) =>
-                    void checkoutPr(pid, prNumber)
-                  }
-                  onOpenAccounts={() => router.openSettings("accounts")}
-                />
-              )}
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center">
+                    <Loader2 className="size-4 animate-spin text-muted-foreground" />
+                  </div>
+                }
+              >
+                {/* Recently visited sessions stay mounted but hidden, so
+                    switching back is instant and stateful. Effects (chat
+                    subscriptions, file loads) are torn down while hidden and
+                    re-run on reveal — the same "reseed on show" discipline as
+                    a fresh mount. */}
+                {mountedSessions.map((w) => (
+                  <Activity
+                    key={w.id}
+                    mode={
+                      view === "session" && w.id === selectedId
+                        ? "visible"
+                        : "hidden"
+                    }
+                  >
+                    <SessionView
+                      workspace={w}
+                      project={projectById.get(w.project_id) ?? null}
+                      onRenamed={onRenamed}
+                      sidebarCollapsed={sidebarCollapsed}
+                      onManageModels={() => router.openSettings("models")}
+                      onDeleteWorkspace={(id) =>
+                        void deleteWorkspaceFromChat(id)
+                      }
+                      onOpenTask={(taskId) => {
+                        setFocusTaskId(taskId);
+                        router.navigate("my-work");
+                      }}
+                    />
+                  </Activity>
+                ))}
+                {view === "session" && selected ? null : view === "search" ? (
+                  <SearchScreen onSelect={openSession} />
+                ) : view === "my-work" ? (
+                  <MyWorkScreen
+                    onOpenSession={(id) => router.openSession(id)}
+                    onStartTask={(task) => void startTaskSession(task)}
+                    onCleanupWorkspace={(id) =>
+                      void deleteWorkspaceFromChat(id)
+                    }
+                    focusTaskId={focusTaskId}
+                    onFocusTaskHandled={() => setFocusTaskId(null)}
+                  />
+                ) : (
+                  <HomeScreen
+                    onCreateSession={(pid, base, prompt) =>
+                      void createSession(pid, base, prompt)
+                    }
+                    onQuickChat={(prompt) => void newQuickChat(prompt)}
+                    onAddProject={() => void pickProject()}
+                    onCheckoutPr={(pid, prNumber) =>
+                      void checkoutPr(pid, prNumber)
+                    }
+                    onOpenAccounts={() => router.openSettings("accounts")}
+                  />
+                )}
+              </Suspense>
             </ErrorBoundary>
           </main>
 
-          <SettingsScreen
-            open={settingsTab !== null}
-            onOpenChange={(o) =>
-              o ? router.openSettings() : router.closeSettings()
-            }
-            initialTab={settingsTab ?? "general"}
-            onTabChange={router.settingsTabChanged}
-            onAddProject={() => void pickProject()}
-            onOpenProjectSettings={(p) => {
-              router.closeSettings();
-              setSettingsInitialTab("general");
-              setSettingsProject(p);
-            }}
-          />
+          <Suspense fallback={null}>
+            {settingsMounted && (
+              <SettingsScreen
+                open={settingsTab !== null}
+                onOpenChange={(o) =>
+                  o ? router.openSettings() : router.closeSettings()
+                }
+                initialTab={settingsTab ?? "general"}
+                onTabChange={router.settingsTabChanged}
+                onAddProject={() => void pickProject()}
+                onOpenProjectSettings={(p) => {
+                  router.closeSettings();
+                  setSettingsInitialTab("general");
+                  setSettingsProject(p);
+                }}
+              />
+            )}
 
-          {branchModalProject && (
-            <NewWorkspaceModal
-              project={branchModalProject}
-              onClose={() => setBranchModalProject(null)}
-              onCreated={openNewWorkspace}
-            />
-          )}
+            {branchModalProject && (
+              <NewWorkspaceModal
+                project={branchModalProject}
+                onClose={() => setBranchModalProject(null)}
+                onCreated={openNewWorkspace}
+              />
+            )}
 
-          {prModalProject && (
-            <CreateFromPrModal
-              project={prModalProject}
-              onClose={() => setPrModalProject(null)}
-              onCreated={openNewWorkspace}
-            />
-          )}
+            {prModalProject && (
+              <CreateFromPrModal
+                project={prModalProject}
+                onClose={() => setPrModalProject(null)}
+                onCreated={openNewWorkspace}
+              />
+            )}
 
-          {settingsProject && (
-            <ProjectSettingsDialog
-              project={settingsProject}
-              initialTab={settingsInitialTab}
-              open
-              onOpenChange={(o) => !o && setSettingsProject(null)}
-              onUpdated={(updated) => {
-                applyProject(updated);
-                setSettingsProject((cur) =>
-                  cur?.id === updated.id
-                    ? { ...updated, workspaces: cur.workspaces }
-                    : cur,
-                );
-              }}
-              workspaceId={
-                selected?.id ?? settingsProject.workspaces[0]?.id ?? ""
-              }
-            />
-          )}
+            {settingsProject && (
+              <ProjectSettingsDialog
+                project={settingsProject}
+                initialTab={settingsInitialTab}
+                open
+                onOpenChange={(o) => !o && setSettingsProject(null)}
+                onUpdated={(updated) => {
+                  applyProject(updated);
+                  setSettingsProject((cur) =>
+                    cur?.id === updated.id
+                      ? { ...updated, workspaces: cur.workspaces }
+                      : cur,
+                  );
+                }}
+                workspaceId={
+                  selected?.id ?? settingsProject.workspaces[0]?.id ?? ""
+                }
+              />
+            )}
+          </Suspense>
         </div>
       </WorkspaceDataProvider>
     </GitHubProvider>

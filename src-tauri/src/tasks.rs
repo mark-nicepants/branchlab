@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::util::LockExt;
 use crate::util::{new_id, now_ms};
@@ -58,7 +58,7 @@ pub enum EstimateUnit {
 
 /// A file attached to a task. Bytes live under app-data
 /// `task-files/<task_id>/<id>-<name>`; this is the metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskAttachment {
     pub id: String,
@@ -82,7 +82,7 @@ pub enum ColumnRole {
     Done,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Column {
     pub id: String,
@@ -95,7 +95,7 @@ pub struct Column {
     pub deleted_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
@@ -152,7 +152,7 @@ struct BoardData {
 }
 
 /// What the frontend sees: live records only, sorted by position.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardSnapshot {
     pub columns: Vec<Column>,
@@ -186,6 +186,8 @@ pub struct TaskPatch {
 pub struct TaskStore {
     data: Mutex<BoardData>,
     file: PathBuf,
+    /// Last `tasks:changed` payload, so `emit_changed` can skip no-op emits.
+    last_emitted: Mutex<Option<BoardSnapshot>>,
 }
 
 /// Append an activity entry (caller holds the lock and persists).
@@ -216,7 +218,7 @@ impl TaskStore {
         // (fresh seed, layout canonicalization, number backfill) — an
         // unchanged board is never rewritten on startup.
         let migrated = canonicalize(&mut data) | backfill_numbers(&mut data);
-        let store = Self { data: Mutex::new(data), file };
+        let store = Self { data: Mutex::new(data), file, last_emitted: Mutex::new(None) };
         if migrated {
             store.persist(&store.data.lock_safe());
         }
@@ -965,9 +967,38 @@ fn renumber_if_cramped(data: &mut BoardData, column_id: &str) {
 }
 
 // ── Tauri command surface (wrapped in src/lib/api.ts) ────────────────────
+//
+// Mutating commands are async + spawn_blocking: each one persists the board
+// (pretty JSON + atomic write), which must not run on the main thread where
+// Tauri executes sync commands. `TaskStore` isn't `Clone`, so the closure
+// reaches it through the `AppHandle`.
 
+/// Emit the board to the UI, skipping the event when nothing changed since
+/// the last emit (same change-compare as `workspace:session`/`workspace:pr`).
 pub fn emit_changed(app: &AppHandle, store: &TaskStore) {
-    let _ = app.emit("tasks:changed", store.snapshot());
+    let snap = store.snapshot();
+    let mut last = store.last_emitted.lock_safe();
+    if last.as_ref() == Some(&snap) {
+        return;
+    }
+    *last = Some(snap.clone());
+    drop(last);
+    let _ = app.emit("tasks:changed", snap);
+}
+
+/// Run `f` against the store off the main thread, then emit the board.
+async fn mutate<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&TaskStore) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let tasks = app.state::<TaskStore>();
+        let out = f(&tasks)?;
+        emit_changed(&app, &tasks);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -976,51 +1007,39 @@ pub fn board_snapshot(tasks: State<TaskStore>) -> BoardSnapshot {
 }
 
 #[tauri::command]
-pub fn task_create(
+pub async fn task_create(
     title: String,
     description: Option<String>,
     project_id: Option<String>,
     column_id: Option<String>,
     parent_id: Option<String>,
     app: AppHandle,
-    tasks: State<TaskStore>,
 ) -> Result<Task, String> {
-    let task = tasks.create_task(title, description, project_id, column_id, parent_id)?;
-    emit_changed(&app, &tasks);
-    Ok(task)
+    mutate(app, move |t| t.create_task(title, description, project_id, column_id, parent_id)).await
 }
 
 #[tauri::command]
-pub fn task_update(task_id: String, patch: TaskPatch, app: AppHandle, tasks: State<TaskStore>) -> Result<(), String> {
-    tasks.update_task(&task_id, patch)?;
-    emit_changed(&app, &tasks);
-    Ok(())
+pub async fn task_update(task_id: String, patch: TaskPatch, app: AppHandle) -> Result<(), String> {
+    mutate(app, move |t| t.update_task(&task_id, patch)).await
 }
 
 #[tauri::command]
-pub fn task_delete(task_id: String, app: AppHandle, tasks: State<TaskStore>) -> Result<(), String> {
-    tasks.delete_task(&task_id)?;
-    emit_changed(&app, &tasks);
-    Ok(())
+pub async fn task_delete(task_id: String, app: AppHandle) -> Result<(), String> {
+    mutate(app, move |t| t.delete_task(&task_id)).await
 }
 
 #[tauri::command]
-pub fn task_move(
-    task_id: String,
-    column_id: String,
-    position: f64,
-    app: AppHandle,
-    tasks: State<TaskStore>,
-) -> Result<(), String> {
-    tasks.move_task(&task_id, &column_id, position)?;
-    emit_changed(&app, &tasks);
-    Ok(())
+pub async fn task_move(task_id: String, column_id: String, position: f64, app: AppHandle) -> Result<(), String> {
+    mutate(app, move |t| t.move_task(&task_id, &column_id, position)).await
 }
 
 #[tauri::command]
-pub fn board_set_estimate_unit(unit: EstimateUnit, app: AppHandle, tasks: State<TaskStore>) {
-    tasks.set_estimate_unit(unit);
-    emit_changed(&app, &tasks);
+pub async fn board_set_estimate_unit(unit: EstimateUnit, app: AppHandle) -> Result<(), String> {
+    mutate(app, move |t| {
+        t.set_estimate_unit(unit);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1029,10 +1048,8 @@ pub fn task_activity(task_id: String, tasks: State<TaskStore>) -> Vec<ActivityEn
 }
 
 #[tauri::command]
-pub fn task_mark_done(task_id: String, app: AppHandle, tasks: State<TaskStore>) -> Result<(), String> {
-    tasks.mark_done(&task_id)?;
-    emit_changed(&app, &tasks);
-    Ok(())
+pub async fn task_mark_done(task_id: String, app: AppHandle) -> Result<(), String> {
+    mutate(app, move |t| t.mark_done(&task_id)).await
 }
 
 #[cfg(test)]

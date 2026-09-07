@@ -11,6 +11,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -63,7 +64,21 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       duration: Infinity,
     });
     try {
-      await update.downloadAndInstall();
+      // Re-issuing the toast with the same id updates it in place.
+      let total = 0;
+      let done = 0;
+      await update.download((ev) => {
+        if (ev.event === "Started") total = ev.data.contentLength ?? 0;
+        else if (ev.event === "Progress") done += ev.data.chunkLength;
+        else if (ev.event === "Finished") return;
+        const pct = total ? ` ${Math.round((done / total) * 100)}%` : "";
+        toast.loading(`Downloading update…${pct}`, {
+          id: progress,
+          duration: Infinity,
+        });
+      });
+      toast.loading("Installing update…", { id: progress, duration: Infinity });
+      await update.install();
       await relaunch();
     } catch (e) {
       setInstalling(false);
@@ -126,20 +141,27 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(interval);
   }, [prefs.autoCheckUpdates, runCheck]);
 
-  return (
-    <UpdateCtx.Provider
-      value={{
-        availableVersion,
-        installing,
-        installUpdate,
-        lastCheckedAt,
-        checking,
-        checkNow,
-      }}
-    >
-      {children}
-    </UpdateCtx.Provider>
+  // Memoized so a re-render of this provider doesn't re-render every consumer.
+  const value = useMemo<UpdateCtxValue>(
+    () => ({
+      availableVersion,
+      installing,
+      installUpdate,
+      lastCheckedAt,
+      checking,
+      checkNow,
+    }),
+    [
+      availableVersion,
+      installing,
+      installUpdate,
+      lastCheckedAt,
+      checking,
+      checkNow,
+    ],
   );
+
+  return <UpdateCtx.Provider value={value}>{children}</UpdateCtx.Provider>;
 }
 
 export function useAppUpdate() {

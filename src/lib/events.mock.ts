@@ -8,14 +8,6 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AccountsPayload,
   BoardSnapshot,
-  ChatBlockEvent,
-  ChatCommandsEvent,
-  ChatConfigEvent,
-  ChatContextEvent,
-  ChatEntryEvent,
-  ChatPermissionEvent,
-  ChatResetEvent,
-  ChatTurnEvent,
   EventPayloads,
   GitHubLoginEvent,
   GitPayload,
@@ -94,31 +86,6 @@ export function onReviewInbox(cb: (p: ReviewInboxPayload) => void) {
 }
 export function onGitHubLogin(cb: (p: GitHubLoginEvent) => void) {
   return on("github:login", cb);
-}
-
-export function onChatEntry(cb: (p: ChatEntryEvent) => void) {
-  return on("chat:entry", cb);
-}
-export function onChatBlock(cb: (p: ChatBlockEvent) => void) {
-  return on("chat:block", cb);
-}
-export function onChatTurn(cb: (p: ChatTurnEvent) => void) {
-  return on("chat:turn", cb);
-}
-export function onChatPermission(cb: (p: ChatPermissionEvent) => void) {
-  return on("chat:permission", cb);
-}
-export function onChatConfig(cb: (p: ChatConfigEvent) => void) {
-  return on("chat:config", cb);
-}
-export function onChatReset(cb: (p: ChatResetEvent) => void) {
-  return on("chat:reset", cb);
-}
-export function onChatContext(cb: (p: ChatContextEvent) => void) {
-  return on("chat:context", cb);
-}
-export function onChatCommands(cb: (p: ChatCommandsEvent) => void) {
-  return on("chat:commands", cb);
 }
 
 export function onWorkspaceNotify(cb: (p: NotifyPayload) => void) {

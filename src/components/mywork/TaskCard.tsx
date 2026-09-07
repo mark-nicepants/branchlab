@@ -1,7 +1,7 @@
 // One board card + the small status primitives it shares with the dialogs:
 // the GitHub-Projects-style state glyph, the live status/PR/dep chips, and a
 // parent card's segmented subtask bar.
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import {
   CircleDot,
   Clock,
@@ -302,7 +302,10 @@ function SubtaskBar({
   );
 }
 
-export function TaskCard({
+// memo'd: the board re-renders on every watcher push; a card only needs to
+// when its own task/slices (or focus/drag state) change. The parent passes
+// per-workspace slices, not the whole maps, so this comparison stays shallow.
+export const TaskCard = memo(function TaskCard({
   task,
   columnRole,
   ctx,
@@ -493,4 +496,4 @@ export function TaskCard({
       </ContextMenuContent>
     </ContextMenu>
   );
-}
+});

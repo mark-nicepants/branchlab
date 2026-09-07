@@ -15,7 +15,7 @@ import {
   Search,
   SquareArrowOutUpRight,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Activity, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import { workspaceFiles } from "../../lib/api";
@@ -81,7 +81,9 @@ export function ChangesPanel({
         {actions && <div className="ml-auto py-1">{actions}</div>}
       </header>
 
-      {tab === "changes" ? (
+      {/* Tabs stay mounted but hidden so the file tree's expansion, the
+          filter text and the tools panel survive tab switches. */}
+      <Activity mode={tab === "changes" ? "visible" : "hidden"}>
         <ChangesTab
           workspace={workspace}
           viewed={viewed}
@@ -91,14 +93,16 @@ export function ChangesPanel({
           scope={scope}
           onScopeChange={onScopeChange}
         />
-      ) : tab === "files" ? (
+      </Activity>
+      <Activity mode={tab === "files" ? "visible" : "hidden"}>
         <FilesTab workspace={workspace} onViewFile={onViewFile} />
-      ) : (
+      </Activity>
+      <Activity mode={tab === "config" ? "visible" : "hidden"}>
         <ServerToolsPanel
           workspaceId={workspace.id}
           onRestart={() => onRestart?.()}
         />
-      )}
+      </Activity>
     </div>
   );
 }
@@ -134,11 +138,7 @@ function ChangesTab({
   const { changes } = useWorkspaceData();
   const files = changes ?? [];
 
-  const turnPaths = useMemo(
-    () => turnFilePaths(files, lastTurn),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [files.map((f) => f.path).join(","), lastTurn],
-  );
+  const turnPaths = turnFilePaths(files, lastTurn);
   const effScope: ChangeScope =
     scope === "turn" && turnPaths.size > 0 ? "turn" : "all";
   const scoped =

@@ -163,6 +163,9 @@ pub enum EngineEvent {
     /// The agent is asking permission; `reply` resolves with the chosen option id
     /// (or `None` to cancel/reject).
     Permission { req: PermissionReq, reply: oneshot::Sender<Option<String>> },
+    /// A one-line lifecycle notice for the transcript (System/Info entry),
+    /// e.g. the agent compacted its context (ACP's unstable `CompactionUpdate`).
+    Notice(String),
     /// A fatal engine/transport error (the connection is going away).
     Error(String),
     /// The connection closed.

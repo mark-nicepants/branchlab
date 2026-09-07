@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 pub fn start(app: AppHandle, data_dir: &Path) {
     let listener = match TcpListener::bind("127.0.0.1:0") {
@@ -87,7 +87,7 @@ fn dispatch(req: &Value, app: &AppHandle) -> Result<Value, String> {
         }
         other => return Err(format!("unknown op: {other}")),
     };
-    let _ = app.emit("tasks:changed", tasks.snapshot());
+    crate::tasks::emit_changed(app, &tasks);
     Ok(result)
 }
 

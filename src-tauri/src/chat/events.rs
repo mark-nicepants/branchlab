@@ -1,15 +1,69 @@
-//! Backend → frontend chat deltas (Tauri events).
+//! Backend → frontend chat deltas.
 //!
-//! Every payload is camelCase and mirrored in `src/lib/types.ts`; the frontend
-//! subscribes only through `src/lib/events.ts`. Emitted from the manager's event
-//! loop as the normalized model changes. `workspace:session` / `workspace:notify`
-//! are NOT here — the supervisor owns those, sourced from the manager's
-//! `TurnEvent` broadcast.
+//! Every payload is camelCase and mirrored in `src/lib/types.ts`. The `chat:*`
+//! deltas travel over a per-workspace `tauri::ipc::Channel` bound by `chat_open`
+//! (ordered, no global event bus, no JS-side workspace filtering) as one tagged
+//! `ChatEvent`; a workspace with no open chat view has no sink and its deltas
+//! are dropped — the transcript is re-read from SQLite on the next open.
+//! `workspace:todos` stays a global Tauri event: `useTodos` consumes it outside
+//! the chat view. `workspace:session` / `workspace:notify` are NOT here — the
+//! supervisor owns those, sourced from the manager's `TurnEvent` broadcast.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::ipc::{Channel, IpcResponse};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat::model::{Block, CollapseSummary, ConfigOption, Entry, TurnStatus, UsageInfo};
+use crate::util::LockExt;
+
+/// One `chat:*` delta as delivered over the channel — a discriminated union
+/// on `type`, mirrored as `ChatEvent` in `src/lib/types.ts`.
+#[derive(Serialize, Clone)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum ChatEvent<'a> {
+    Entry(EntryEvent<'a>),
+    Block(BlockEvent<'a>),
+    Turn(TurnEventPayload<'a>),
+    Permission(PermissionEvent<'a>),
+    Config(ConfigEvent<'a>),
+    Reset(ResetEvent<'a>),
+    Context(ContextEvent<'a>),
+    Commands(CommandsEvent<'a>),
+}
+
+/// The open chat views' delta sinks, keyed by workspace (Tauri-managed state).
+/// Untyped `Channel` because `ChatEvent` borrows the manager's model — the
+/// payload is serialized once here, at the send.
+#[derive(Default)]
+pub struct ChatSinks(Mutex<HashMap<String, Channel>>);
+
+impl ChatSinks {
+    pub fn bind(&self, workspace_id: &str, channel: Channel) {
+        self.0.lock_safe().insert(workspace_id.to_string(), channel);
+    }
+
+    /// Unbind only if `channel` is still the bound one: a remount's
+    /// `chat_open` may already have replaced it (StrictMode runs
+    /// mount → cleanup → mount in one tick).
+    pub fn unbind(&self, workspace_id: &str, channel: &Channel) {
+        let mut map = self.0.lock_safe();
+        if map.get(workspace_id).is_some_and(|c| c.id() == channel.id()) {
+            map.remove(workspace_id);
+        }
+    }
+}
+
+fn send(app: &AppHandle, workspace_id: &str, event: ChatEvent<'_>) {
+    let Some(sinks) = app.try_state::<ChatSinks>() else { return };
+    // Clone the (Arc-backed) channel out so the lock isn't held across the send.
+    let Some(channel) = sinks.0.lock_safe().get(workspace_id).cloned() else { return };
+    if let Ok(body) = event.body() {
+        let _ = channel.send(body);
+    }
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -113,11 +167,11 @@ pub(crate) struct TodosEvent<'a> {
 }
 
 pub fn emit_entry(app: &AppHandle, workspace_id: &str, entry: &Entry) {
-    let _ = app.emit("chat:entry", EntryEvent { workspace_id, entry });
+    send(app, workspace_id, ChatEvent::Entry(EntryEvent { workspace_id, entry }));
 }
 
 pub fn emit_block(app: &AppHandle, workspace_id: &str, entry_seq: i64, block: &Block) {
-    let _ = app.emit("chat:block", BlockEvent { workspace_id, entry_seq, block });
+    send(app, workspace_id, ChatEvent::Block(BlockEvent { workspace_id, entry_seq, block }));
 }
 
 pub fn emit_turn(
@@ -129,7 +183,11 @@ pub fn emit_turn(
     usage: Option<&UsageInfo>,
     ended_at: Option<i64>,
 ) {
-    let _ = app.emit("chat:turn", TurnEventPayload { workspace_id, entry_seq, status, summary, usage, ended_at });
+    send(
+        app,
+        workspace_id,
+        ChatEvent::Turn(TurnEventPayload { workspace_id, entry_seq, status, summary, usage, ended_at }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,24 +200,27 @@ pub fn emit_permission(
     title: Option<&str>,
     options: &[PermChoiceDto],
 ) {
-    let _ = app
-        .emit("chat:permission", PermissionEvent { workspace_id, entry_seq, request_id, tool_call_id, title, options });
+    send(
+        app,
+        workspace_id,
+        ChatEvent::Permission(PermissionEvent { workspace_id, entry_seq, request_id, tool_call_id, title, options }),
+    );
 }
 
 pub fn emit_config(app: &AppHandle, workspace_id: &str, options: &[ConfigOption]) {
-    let _ = app.emit("chat:config", ConfigEvent { workspace_id, options });
+    send(app, workspace_id, ChatEvent::Config(ConfigEvent { workspace_id, options }));
 }
 
 pub fn emit_reset(app: &AppHandle, workspace_id: &str) {
-    let _ = app.emit("chat:reset", ResetEvent { workspace_id });
+    send(app, workspace_id, ChatEvent::Reset(ResetEvent { workspace_id }));
 }
 
 pub fn emit_context(app: &AppHandle, workspace_id: &str, used: u64, max: u64) {
-    let _ = app.emit("chat:context", ContextEvent { workspace_id, used, max });
+    send(app, workspace_id, ChatEvent::Context(ContextEvent { workspace_id, used, max }));
 }
 
 pub fn emit_commands(app: &AppHandle, workspace_id: &str, commands: &[CommandInfo]) {
-    let _ = app.emit("chat:commands", CommandsEvent { workspace_id, commands });
+    send(app, workspace_id, ChatEvent::Commands(CommandsEvent { workspace_id, commands }));
 }
 
 pub fn emit_todos(app: &AppHandle, workspace_id: &str, todos: &[Todo]) {

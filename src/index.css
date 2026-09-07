@@ -1,7 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/geist";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -598,27 +597,7 @@
      ScrollArea hides its own native scrollbar and renders a themed thumb, so
      these rules only style plain overflow containers. */
   * {
-    scrollbar-width: thin;
-    scrollbar-color: color-mix(in oklab, var(--foreground) 20%, transparent)
-      transparent;
-  }
-  ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
-  }
-  ::-webkit-scrollbar-track,
-  ::-webkit-scrollbar-corner {
-    background: transparent;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: color-mix(in oklab, var(--foreground) 20%, transparent);
-    background-clip: padding-box;
-    border: 2px solid transparent;
-    border-radius: 999px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: color-mix(in oklab, var(--foreground) 35%, transparent);
-    background-clip: padding-box;
+    @apply scrollbar-thin scrollbar-thumb-foreground/20 scrollbar-track-transparent;
   }
   html {
     @apply font-sans;

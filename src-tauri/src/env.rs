@@ -8,6 +8,12 @@
 use serde::Serialize;
 use std::process::Command;
 
+/// The opencode release BranchLab is developed and tested against (bump it in
+/// each BranchLab release). The ACP surface we depend on — `session/resume`,
+/// config options, per-turn usage — is present since 1.3.16, so older builds
+/// still work; the UI prompts to update rather than blocking.
+pub const MIN_OPENCODE_VERSION: &str = "1.18.29";
+
 /// State of one external dependency.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolStatus {
@@ -17,12 +23,24 @@ pub struct ToolStatus {
     pub path: Option<String>,
     /// Version string as reported by the tool, if obtainable.
     pub version: Option<String>,
+    /// Minimum version BranchLab wants (only set for opencode).
+    pub required: Option<String>,
+    /// `version` is known and older than `required`.
+    pub outdated: bool,
 }
 
 impl ToolStatus {
     fn missing() -> Self {
-        Self { found: false, path: None, version: None }
+        Self { found: false, path: None, version: None, required: None, outdated: false }
     }
+}
+
+/// Dotted numeric version compare (`1.18.4` < `1.18.29`); a non-numeric
+/// component (`1.18.29-beta`) is treated as 0 for that slot.
+fn version_lt(a: &str, b: &str) -> bool {
+    let parse =
+        |v: &str| -> Vec<u64> { v.trim_start_matches('v').split('.').map(|c| c.parse().unwrap_or(0)).collect() };
+    parse(a) < parse(b)
 }
 
 /// Aggregate environment report returned to the frontend.
@@ -51,7 +69,13 @@ fn probe_tool(bin: &str, version_args: &[&str], extract: fn(&str) -> Option<Stri
             extract(text.trim())
         });
 
-    ToolStatus { found: true, path: Some(resolved.to_string_lossy().into_owned()), version }
+    ToolStatus {
+        found: true,
+        path: Some(resolved.to_string_lossy().into_owned()),
+        version,
+        required: None,
+        outdated: false,
+    }
 }
 
 /// First PATH entry containing `bin` as a file — enough for our own binaries
@@ -72,8 +96,11 @@ fn extract_git_version(out: &str) -> Option<String> {
 
 /// Build a full environment report.
 pub fn probe() -> EnvReport {
+    let mut opencode = probe_tool("opencode", &["--version"], extract_opencode_version);
+    opencode.required = Some(MIN_OPENCODE_VERSION.to_string());
+    opencode.outdated = opencode.version.as_deref().is_some_and(|v| version_lt(v, MIN_OPENCODE_VERSION));
     EnvReport {
-        opencode: probe_tool("opencode", &["--version"], extract_opencode_version),
+        opencode,
         git: probe_tool("git", &["--version"], extract_git_version),
         gh: probe_tool("gh", &["--version"], crate::github::auth::extract_gh_version),
     }
@@ -85,4 +112,37 @@ pub fn probe() -> EnvReport {
 #[tauri::command]
 pub async fn probe_environment() -> EnvReport {
     probe()
+}
+
+/// Tauri command: run `opencode upgrade` (opencode's own self-updater, which
+/// knows how it was installed) and return the version it left behind. Off the
+/// main thread: the download takes seconds.
+#[tauri::command]
+pub async fn opencode_upgrade() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let bin = find_on_path("opencode").ok_or("opencode not found on PATH")?;
+        let out = Command::new(&bin).arg("upgrade").output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        probe_tool("opencode", &["--version"], extract_opencode_version)
+            .version
+            .ok_or_else(|| "upgraded, but the new version could not be read".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_compare_is_numeric_not_lexical() {
+        assert!(version_lt("1.18.4", "1.18.29"));
+        assert!(!version_lt("1.18.29", "1.18.29"));
+        assert!(!version_lt("1.19.0", "1.18.29"));
+        assert!(version_lt("v1.17.7", "1.18.29"));
+        assert!(version_lt("1.18", "1.18.29"));
+    }
 }

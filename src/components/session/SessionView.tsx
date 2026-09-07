@@ -27,7 +27,12 @@ import {
   type NewReviewComment,
   type ReviewComment,
 } from "../../lib/review";
-import type { AutofixMode, ProjectView, Workspace } from "../../lib/types";
+import type {
+  AutofixMode,
+  Entry,
+  ProjectView,
+  Workspace,
+} from "../../lib/types";
 import { workspaceLabel } from "../../lib/types";
 import { ChangesView } from "../center/ChangesView";
 import { FileView } from "../center/FileView";
@@ -58,6 +63,25 @@ type PanelMode =
   | { kind: "list" }
   | { kind: "diff"; file: string | null }
   | { kind: "file"; file: string };
+
+/** Newest assistant turn's edited files + the user prompt that started it. */
+function findLastTurn(es: Entry[]): LastTurnInfo | null {
+  for (let i = es.length - 1; i >= 0; i--) {
+    const e = es[i];
+    if (e.type !== "assistant") continue;
+    let label: string | null = null;
+    for (let j = i - 1; j >= 0; j--) {
+      const u = es[j];
+      if (u.type === "user") {
+        // Typed displays (e.g. review cards) project to a one-line label.
+        label = displayText(u.display) || null;
+        break;
+      }
+    }
+    return { files: e.summary.filesEdited, label };
+  }
+  return null;
+}
 
 /** Panel width bounds: the panel itself and the chat column beside it. */
 const MIN_PANEL_PX = 320;
@@ -99,26 +123,31 @@ export function SessionView({
   const pipeline = usePrPipeline(workspace.id, isWorktree);
   // Autofix mode is backend-owned. The `workspace:pr` payload carries the
   // authoritative mode (persisted in the registry), so it survives workspace
-  // switches; fall back to the registry snapshot on the workspace prop. Mirror
-  // locally for instant control feedback.
-  const backendMode = prByWorkspace[workspace.id]?.mode;
-  const [autofixMode, setAutofixModeState] = useState<AutofixMode>(
-    backendMode ?? workspace.autofix_mode,
-  );
-  useEffect(() => {
-    setAutofixModeState(backendMode ?? workspace.autofix_mode);
-  }, [workspace.id, backendMode, workspace.autofix_mode]);
+  // switches; fall back to the registry snapshot on the workspace prop. A
+  // local override gives instant control feedback and is superseded the
+  // moment the backend value moves (normally to echo the change).
+  const backendMode =
+    prByWorkspace[workspace.id]?.mode ?? workspace.autofix_mode;
+  const [override, setOverride] = useState<{
+    base: AutofixMode;
+    value: AutofixMode;
+  } | null>(null);
+  const autofixMode =
+    override && override.base === backendMode ? override.value : backendMode;
   const changeAutofixMode = useCallback(
     (m: AutofixMode) => {
-      setAutofixModeState(m);
+      setOverride({ base: backendMode, value: m });
       void setAutofixMode(workspace.id, m);
     },
-    [workspace.id],
+    [workspace.id, backendMode],
   );
 
   const changesOpen = prefs.changesPanelOpen;
   const [panelMode, setPanelMode] = useState<PanelMode>({ kind: "list" });
-  const [panelMax, setPanelMax] = useState(false);
+  // Focus mode (panel maximizes over the session body) only exists while
+  // the panel is open; closing it always lands back in split mode.
+  const [panelMaxOn, setPanelMax] = useState(false);
+  const panelMax = changesOpen && panelMaxOn;
   const [viewed, setViewed] = useState<Set<string>>(new Set());
 
   const toggleViewed = useCallback((path: string) => {
@@ -137,30 +166,13 @@ export function SessionView({
   // ── "Last turn" scope source: the newest assistant turn's edited files plus
   //    the user prompt that started it (the collapse summary is backend-computed
   //    and streams live, so this stays correct mid-turn). ──
-  const lastTurn: LastTurnInfo | null = useMemo(() => {
-    const es = chat.entries;
-    for (let i = es.length - 1; i >= 0; i--) {
-      const e = es[i];
-      if (e.type !== "assistant") continue;
-      let label: string | null = null;
-      for (let j = i - 1; j >= 0; j--) {
-        const u = es[j];
-        if (u.type === "user") {
-          // Typed displays (e.g. review cards) project to a one-line label.
-          label = displayText(u.display) || null;
-          break;
-        }
-      }
-      return { files: e.summary.filesEdited, label };
-    }
-    return null;
-  }, [chat.entries]);
+  const lastTurn = useMemo(() => findLastTurn(chat.entries), [chat.entries]);
 
   // Changes-panel scope, shared between the file list and the diff view.
-  // Reset to "Last turn" per workspace — reviewing the newest work is the
-  // default posture after an AI turn.
+  // Starts at "Last turn" — reviewing the newest work is the default posture
+  // after an AI turn. (SessionView is keyed per workspace in App, so mount
+  // state is per-workspace state; no reset effect needed.)
   const [changeScope, setChangeScope] = useState<ChangeScope>("turn");
-  useEffect(() => setChangeScope("turn"), [workspace.id]);
 
   // Bumps as the newest turn progresses (per completed step and on terminal
   // status), so per-file diffs re-fetch even when an edit leaves a file's
@@ -178,7 +190,6 @@ export function SessionView({
 
   // ── Pending review comments (per workspace, in-memory) ──
   const [comments, setComments] = useState<ReviewComment[]>([]);
-  useEffect(() => setComments([]), [workspace.id]);
 
   const addComment = useCallback(
     (c: NewReviewComment) =>
@@ -211,8 +222,9 @@ export function SessionView({
   const [changesPx, setChangesPx] = useState(() =>
     Math.max(MIN_PANEL_PX, prefs.changesPanelWidthPx),
   );
+  // Mirrors changesPx for the mouseup handler; written by the drag itself
+  // (the only place changesPx changes after mount).
   const changesPxRef = useRef(changesPx);
-  changesPxRef.current = changesPx;
   // Keep the chat column usable when the window shrinks: cap the panel to the
   // body width minus the chat minimum (the saved width is restored on regrow).
   const effectivePx =
@@ -267,11 +279,6 @@ export function SessionView({
     },
     [setPref],
   );
-
-  // ── Focus mode: the panel maximizes over the whole session body ──
-  useEffect(() => {
-    if (!changesOpen) setPanelMax(false);
-  }, [changesOpen]);
 
   // Esc peels back one layer at a time: popups first (dialogs, menus — they
   // handle Esc themselves, we stay out of the way), then focus mode, then the
@@ -384,7 +391,10 @@ export function SessionView({
                     "relative",
                     changesOpen && "bg-accent text-accent-foreground",
                   )}
-                  onClick={() => setPref("changesPanelOpen", !changesOpen)}
+                  onClick={() => {
+                    setPref("changesPanelOpen", !changesOpen);
+                    setPanelMax(false);
+                  }}
                 >
                   <Columns2 className="size-4" />
                   {changedCount > 0 && (

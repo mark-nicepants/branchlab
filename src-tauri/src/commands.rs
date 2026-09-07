@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use tauri::{Emitter, State};
+use tauri::{Manager, State};
 
 use crate::config::{self, ConfigFile};
 use crate::engine::opencode_http::{self, ToolsStatus};
@@ -24,9 +24,15 @@ fn with_workspace_path<T>(
     f(&path)
 }
 
+/// Registry mutations persist the registry file (pretty JSON + atomic write)
+/// and some shell out to git. Sync commands run on the main thread in Tauri 2,
+/// so each of these is async + spawn_blocking; `Registry` isn't `Clone`, so
+/// the closure reaches it through the `AppHandle`.
 #[tauri::command]
-pub fn add_project(path: String, registry: State<Registry>) -> Result<ProjectView, String> {
-    registry.add_project(&path)
+pub async fn add_project(path: String, app: tauri::AppHandle) -> Result<ProjectView, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Registry>().add_project(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -35,8 +41,10 @@ pub fn list_projects(registry: State<Registry>) -> Vec<ProjectView> {
 }
 
 #[tauri::command]
-pub fn remove_project(project_id: String, registry: State<Registry>) {
-    registry.remove_project(&project_id);
+pub async fn remove_project(project_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Registry>().remove_project(&project_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Async: `git branch` is a subprocess — spawn_blocking keeps it off the main
@@ -114,12 +122,14 @@ pub fn retry_setup(workspace_id: String, setup: State<crate::setup::SetupManager
 }
 
 #[tauri::command]
-pub fn update_project(
+pub async fn update_project(
     project_id: String,
     update: crate::project::ProjectUpdate,
-    registry: State<Registry>,
+    app: tauri::AppHandle,
 ) -> Result<ProjectView, String> {
-    registry.update_project(&project_id, update)
+    tauri::async_runtime::spawn_blocking(move || app.state::<Registry>().update_project(&project_id, update))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Open PRs for a project (yours + review-requested + assigned), for the
@@ -377,7 +387,7 @@ pub async fn remove_workspace(
     // the user's call, so return the task and let the UI offer it.
     let unlinked = tasks.on_workspace_removed(&workspace_id);
     if unlinked.is_some() {
-        let _ = app.emit("tasks:changed", tasks.snapshot());
+        crate::tasks::emit_changed(&app, &tasks);
     }
     Ok(unlinked)
 }
@@ -388,26 +398,34 @@ pub fn list_workspaces(registry: State<Registry>) -> Vec<Workspace> {
 }
 
 #[tauri::command]
-pub fn rename_workspace(workspace_id: String, name: String, registry: State<Registry>) {
-    registry.rename_workspace(&workspace_id, &name);
+pub async fn rename_workspace(workspace_id: String, name: String, app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Registry>().rename_workspace(&workspace_id, &name))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Rename a fresh worktree's codename branch to the AI-proposed name (a plain
 /// title also works — it gets sanitized). Returns the new branch name, or
 /// null when skipped (quick chat, PR checkout, branch already pushed, or name
 /// collision). Pokes the watcher so the UI picks the rename up immediately.
+/// Async: three git spawns + the watcher's recompute (several more).
 #[tauri::command]
-pub fn rename_workspace_branch(
+pub async fn rename_workspace_branch(
     workspace_id: String,
     branch: String,
-    registry: State<Registry>,
-    watcher: State<GitWatcher>,
+    app: tauri::AppHandle,
+    watcher: State<'_, GitWatcher>,
 ) -> Result<Option<String>, String> {
-    let renamed = registry.rename_branch_for_title(&workspace_id, &branch)?;
-    if renamed.is_some() {
-        watcher.refresh(&workspace_id);
-    }
-    Ok(renamed)
+    let watcher = watcher.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let renamed = app.state::<Registry>().rename_branch_for_title(&workspace_id, &branch)?;
+        if renamed.is_some() {
+            watcher.refresh(&workspace_id);
+        }
+        Ok(renamed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Clear a delivered init prompt (the chat view calls this after sending it).
@@ -539,14 +557,16 @@ pub async fn create_workspace_pr(
 
 /// The GitHub account auto-detected for a project's origin remote (ignoring any
 /// override) — used to label the per-project account selector.
+/// Async: detection reads the git remote (subprocess) — off the main thread.
 #[tauri::command]
-pub fn github_detect_account(
+pub async fn github_detect_account(
     project_id: String,
-    registry: State<Registry>,
-    github: State<crate::github::GithubManager>,
-) -> Option<crate::github::model::AccountView> {
-    let root = registry.repo_root(&project_id)?;
-    github.detect_account(&root)
+    registry: State<'_, Registry>,
+    github: State<'_, crate::github::GithubManager>,
+) -> Result<Option<crate::github::model::AccountView>, String> {
+    let Some(root) = registry.repo_root(&project_id) else { return Ok(None) };
+    let github = github.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || github.detect_account(&root)).await.map_err(|e| e.to_string())
 }
 
 // ── Backend orchestration surface (see supervisor.rs / watcher.rs) ──
@@ -574,44 +594,55 @@ pub async fn set_active_workspace(
 /// Set a workspace's PR autofix mode (off|auto|super); reconciles immediately
 /// so enabling it starts (and disabling stops) background driving now.
 #[tauri::command]
-pub fn set_autofix_mode(
+pub async fn set_autofix_mode(
     workspace_id: String,
     mode: AutofixMode,
-    registry: State<Registry>,
-    supervisor: State<Supervisor>,
-) {
-    registry.set_autofix_mode(&workspace_id, mode);
-    supervisor.note_autofix_mode(&workspace_id, mode);
+    app: tauri::AppHandle,
+    supervisor: State<'_, Supervisor>,
+) -> Result<(), String> {
+    let supervisor = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Registry>().set_autofix_mode(&workspace_id, mode);
+        supervisor.note_autofix_mode(&workspace_id, mode);
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// A complete read of every workspace's sidebar state (diff stat, session
 /// activity, PR/CI). The frontend seeds its store from this on mount, then
 /// applies `workspace:*` event deltas — no startup ordering races, since
 /// nothing depends on events emitted before the webview subscribed.
-/// Async because uncached diff stats spawn `git` per workspace — on the main
-/// thread that would block the UI event loop right at first paint.
+/// Uncached diff stats spawn `git` per workspace, so the whole read runs in
+/// spawn_blocking — on the main thread (or a tokio worker) that would block
+/// the UI event loop / the async pool right at first paint.
 #[tauri::command]
 pub async fn get_sidebar_snapshot(
-    registry: State<'_, Registry>,
+    app: tauri::AppHandle,
     watcher: State<'_, GitWatcher>,
     supervisor: State<'_, Supervisor>,
 ) -> Result<Vec<SidebarWorkspace>, String> {
-    let statuses: std::collections::HashMap<String, crate::supervisor::WorkspaceStatus> =
-        supervisor.sidebar_snapshot().into_iter().map(|s| (s.session.workspace_id.clone(), s)).collect();
-    let rows = registry
-        .all_workspaces()
-        .into_iter()
-        .filter_map(|w| {
-            let status = statuses.get(&w.id)?;
-            Some(SidebarWorkspace {
-                workspace_id: w.id.clone(),
-                diff_stat: watcher.diff_stat_snapshot(&w.id, &w.path),
-                session: status.session.clone(),
-                pr: status.pr.clone(),
+    let watcher = watcher.inner().clone();
+    let supervisor = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let statuses: std::collections::HashMap<String, crate::supervisor::WorkspaceStatus> =
+            supervisor.sidebar_snapshot().into_iter().map(|s| (s.session.workspace_id.clone(), s)).collect();
+        app.state::<Registry>()
+            .all_workspaces()
+            .into_iter()
+            .filter_map(|w| {
+                let status = statuses.get(&w.id)?;
+                Some(SidebarWorkspace {
+                    workspace_id: w.id.clone(),
+                    diff_stat: watcher.diff_stat_snapshot(&w.id, &w.path),
+                    session: status.session.clone(),
+                    pr: status.pr.clone(),
+                })
             })
-        })
-        .collect();
-    Ok(rows)
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// One workspace's complete sidebar state (see [`get_sidebar_snapshot`]).
@@ -726,25 +757,27 @@ fn config_dir(scope: &str, workspace_id: Option<String>, registry: &Registry) ->
     }
 }
 
-/// Read the global or project opencode config file.
+/// Read the global or project opencode config file. Async: file IO.
 #[tauri::command]
-pub fn read_config(
+pub async fn read_config(
     scope: String,
     workspace_id: Option<String>,
-    registry: State<Registry>,
+    registry: State<'_, Registry>,
 ) -> Result<ConfigFile, String> {
-    Ok(config::read(&config_dir(&scope, workspace_id, &registry)?))
+    let dir = config_dir(&scope, workspace_id, &registry)?;
+    tauri::async_runtime::spawn_blocking(move || config::read(&dir)).await.map_err(|e| e.to_string())
 }
 
 /// Write the global or project opencode config file. Returns the written path.
 #[tauri::command]
-pub fn write_config(
+pub async fn write_config(
     scope: String,
     workspace_id: Option<String>,
     content: String,
-    registry: State<Registry>,
+    registry: State<'_, Registry>,
 ) -> Result<String, String> {
-    config::write(&config_dir(&scope, workspace_id, &registry)?, &content)
+    let dir = config_dir(&scope, workspace_id, &registry)?;
+    tauri::async_runtime::spawn_blocking(move || config::write(&dir, &content)).await.map_err(|e| e.to_string())?
 }
 
 /// The global default model (opencode's top-level `model` config), if set.

@@ -37,10 +37,19 @@ const base = (plugins) => ({
     reportUnusedDisableDirectives: "off",
   },
   rules: {
-    "react-hooks/rules-of-hooks": "error",
+    // The plugin's recommended set: rules-of-hooks + the React Compiler-powered
+    // rules (set-state-in-effect, refs, purity, immutability,
+    // preserve-manual-memoization, …). A violation here is also a place where
+    // the compiler bails out of memoizing the component.
+    ...reactHooks.configs.flat.recommended.rules,
     // Error, not warn: the few places where a narrowed dep list is deliberate
     // carry an explicit eslint-disable comment explaining why.
     "react-hooks/exhaustive-deps": "error",
+    // Warn (not error) until the remaining sites are reworked: "reset state
+    // when X changes" effects and render-time ref writes. Each one is also a
+    // component the compiler skips, so they are worth burning down.
+    "react-hooks/set-state-in-effect": "warn",
+    "react-hooks/refs": "warn",
   },
 });
 

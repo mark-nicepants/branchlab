@@ -22,7 +22,6 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import { synthesizeDiff } from "./diff";
 import type { DiffBlock, ToolBlock } from "./types";
 
 /** The coarse family a tool belongs to; drives the outcome slot and the
@@ -46,20 +45,15 @@ export function fmtDuration(ms: number): string {
   return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
 }
 
-/** +added/−removed line counts for a diff (synthesized from old/new text).
- *  `synthesizeDiff` emits one `@@` header followed by one prefixed line per
- *  source line, so the header is dropped and everything after it counts —
- *  a `+++`/`---` prefix guard would silently swallow real content lines that
- *  start with `--`/`++` (YAML separators, markdown rules). */
+/** +added/−removed line counts for a diff. The wire diff is a whole-file
+ *  old/new pair (`synthesizeDiff` renders every old line as `-` and every new
+ *  line as `+`), so the counts are just the line counts of each side — no
+ *  need to build the unified string to count it, and no `+++`/`---` prefix
+ *  guard that would swallow content lines starting with `--`/`++` (YAML
+ *  separators, markdown rules). Same empty-text rule as synthesizeDiff. */
 export function diffStats(diff: DiffBlock): { add: number; del: number } {
-  const unified = synthesizeDiff(diff.oldText ?? "", diff.newText);
-  let add = 0;
-  let del = 0;
-  for (const line of unified.split("\n").slice(1)) {
-    if (line.startsWith("+")) add++;
-    else if (line.startsWith("-")) del++;
-  }
-  return { add, del };
+  const lines = (t: string) => (t === "" ? 0 : t.split("\n").length);
+  return { add: lines(diff.newText), del: lines(diff.oldText ?? "") };
 }
 
 const str = (v: unknown): string | undefined =>

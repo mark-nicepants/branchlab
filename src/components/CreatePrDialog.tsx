@@ -39,17 +39,24 @@ export function CreatePrDialog({ workspace, onClose }: Props) {
   async function submit(commitFirst: boolean) {
     if (!title.trim() || busy) return;
     setBusy(true);
+    const opened = toast.promise(
+      (async () => {
+        if (commitFirst) await commitWorkspace(workspace.id, title.trim());
+        return createWorkspacePr(workspace.id, title.trim(), body);
+      })(),
+      {
+        loading: commitFirst ? "Committing and pushing…" : "Pushing…",
+        success: (res) => ({
+          message: "Pull request opened",
+          action: { label: "Open", onClick: () => void openExternal(res.url) },
+        }),
+        error: (e) => ({ message: "Could not open PR", description: String(e) }),
+      },
+    );
     try {
-      if (commitFirst) {
-        await commitWorkspace(workspace.id, `${title.trim()}`);
-      }
-      const res = await createWorkspacePr(workspace.id, title.trim(), body);
-      toast.success("Pull request opened", {
-        action: { label: "Open", onClick: () => void openExternal(res.url) },
-      });
+      await opened.unwrap();
       onClose();
-    } catch (e) {
-      toast.error("Could not open PR", { description: String(e) });
+    } catch {
       setBusy(false);
     }
   }

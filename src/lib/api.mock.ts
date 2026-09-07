@@ -3,6 +3,7 @@
 // It never touches disk/git; it just returns realistic data so the UI renders.
 
 import { mockEmit } from "./events.mock";
+import { STRESS, stressEntries, stressStream } from "./stress.mock";
 import type {
   Account,
   ActivityEntry,
@@ -14,6 +15,7 @@ import type {
   UnlinkedTask,
   IssueSummary,
   ChatAttachment,
+  ChatEvent,
   ChatSnapshot,
   ChatTurnEvent,
   ConfigFile,
@@ -168,10 +170,17 @@ export function probeEnvironment(): Promise<EnvReport> {
       found: true,
       path: "/usr/local/bin/opencode",
       version: "1.17.4",
+      required: "1.18.29",
+      // `?outdated` shows the update prompt in the browser harness.
+      outdated: new URLSearchParams(location.search).has("outdated"),
     },
-    git: { found: true, path: "/usr/bin/git", version: "2.45.0" },
-    gh: { found: true, path: "/usr/local/bin/gh", version: "2.86.0" },
+    git: { found: true, path: "/usr/bin/git", version: "2.45.0", required: null, outdated: false },
+    gh: { found: true, path: "/usr/local/bin/gh", version: "2.86.0", required: null, outdated: false },
   });
+}
+
+export function opencodeUpgrade(): Promise<string> {
+  return new Promise((r) => setTimeout(() => r("1.18.29"), 1500));
 }
 
 export function addProject(path: string): Promise<ProjectView> {
@@ -547,7 +556,7 @@ export function generateSetupScripts(
 
 export function chatArchive(workspaceId: string): Promise<ChatSnapshot> {
   // Reuse the standard mock transcript so the archive dialog renders rich.
-  return chatOpen(workspaceId);
+  return mockSnapshot(workspaceId);
 }
 
 export function taskStart(taskId: string): Promise<Workspace> {
@@ -863,15 +872,43 @@ const SETUP_ENTRY: Entry = {
   createdAt: Date.now() - 9000,
 };
 
-export function chatOpen(workspaceId: string): Promise<ChatSnapshot> {
+/** The per-workspace delta sinks `chatOpen` bound (the mock's stand-in for
+ *  the backend's `ChatSinks`). */
+const chatSinks = new Map<string, (e: ChatEvent) => void>();
+
+/** Push a `chat:*` delta to the open chat view for `workspaceId`, exactly as
+ *  the Rust chat layer would over its channel (no sink → dropped, as there). */
+export function mockChatEmit(workspaceId: string, event: ChatEvent): void {
+  chatSinks.get(workspaceId)?.(event);
+}
+
+export function chatOpen(
+  workspaceId: string,
+  onEvent: (e: ChatEvent) => void,
+): Promise<ChatSnapshot> {
+  chatSinks.set(workspaceId, onEvent);
   // Seed config so the selectors render immediately.
   setTimeout(
-    () => mockEmit("chat:config", { workspaceId, options: MOCK_CONFIG }),
+    () =>
+      mockChatEmit(workspaceId, {
+        type: "config",
+        workspaceId,
+        options: MOCK_CONFIG,
+      }),
     30,
   );
+  return mockSnapshot(workspaceId);
+}
+
+/** The canned transcript snapshot (shared by `chatOpen` and `chatArchive`). */
+function mockSnapshot(workspaceId: string): Promise<ChatSnapshot> {
   const provisioning = workspaceId === "p1-ws3";
   return Promise.resolve({
-    entries: provisioning ? [SETUP_ENTRY] : [],
+    entries: provisioning
+      ? [SETUP_ENTRY]
+      : STRESS.entries
+        ? stressEntries(STRESS.entries)
+        : [],
     hasMore: false,
     config: MOCK_CONFIG,
     commands: [
@@ -879,6 +916,11 @@ export function chatOpen(workspaceId: string): Promise<ChatSnapshot> {
       { name: "compress", description: "Compress memory files" },
     ],
   });
+}
+
+export function chatClose(workspaceId: string): Promise<void> {
+  chatSinks.delete(workspaceId);
+  return Promise.resolve();
 }
 
 export function chatTodos(): Promise<Todo[]> {
@@ -905,7 +947,8 @@ export function chatSend(args: {
   const turnSeq = nextSeq();
   const now = Date.now();
 
-  mockEmit("chat:entry", {
+  mockChatEmit(ws, {
+    type: "entry",
     workspaceId: ws,
     entry: {
       type: "user",
@@ -921,7 +964,8 @@ export function chatSend(args: {
       createdAt: now,
     },
   });
-  mockEmit("chat:entry", {
+  mockChatEmit(ws, {
+    type: "entry",
     workspaceId: ws,
     entry: {
       type: "assistant",
@@ -944,13 +988,15 @@ export function chatSend(args: {
   });
 
   const block = (block: Block) =>
-    mockEmit("chat:block", {
+    mockChatEmit(ws, {
+      type: "block",
       workspaceId: ws,
       entrySeq: turnSeq,
       block,
     });
   const turn = (status: ChatTurnEvent["status"], headline: string) =>
-    mockEmit("chat:turn", {
+    mockChatEmit(ws, {
+      type: "turn",
       workspaceId: ws,
       entrySeq: turnSeq,
       status,
@@ -965,6 +1011,13 @@ export function chatSend(args: {
       endedAt: status === "completed" ? Date.now() : null,
     });
   const t = (ms: number, fn: () => void) => setTimeout(fn, ms);
+
+  if (STRESS.entries) {
+    // Bench mode: a long streamed answer at token cadence, no showcase steps.
+    turn("streaming", "");
+    stressStream(block, () => turn("completed", "Streamed a long answer"));
+    return Promise.resolve();
+  }
 
   // A showcase turn exercising every step kind the renderer supports:
   // streamed thought, read, search, failed command, edit+diff, fetch,
@@ -1113,7 +1166,8 @@ export function chatSend(args: {
       diff: null,
     });
     turn("awaitingPermission", "");
-    mockEmit("chat:permission", {
+    mockChatEmit(ws, {
+      type: "permission",
       workspaceId: ws,
       entrySeq: turnSeq,
       requestId: `perm-${turnSeq}`,
@@ -1147,7 +1201,12 @@ export function chatSend(args: {
             ? "Fixed. The config parser was dropping the trailing newline that `preserves_trailing_newline` expects — `read()` now normalizes it, and all three call sites are unaffected. Pushed; CI is re-running."
             : "Fixed locally, but the push was rejected — the branch is ready whenever you want to push it yourself.",
         });
-        mockEmit("chat:context", { workspaceId: ws, used: 12400, max: 200000 });
+        mockChatEmit(ws, {
+          type: "context",
+          workspaceId: ws,
+          used: 12400,
+          max: 200000,
+        });
         turn("completed", "Fixed the failing config test");
       },
     };

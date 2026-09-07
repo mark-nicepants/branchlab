@@ -61,11 +61,22 @@ export function ServerToolsPanel({ workspaceId, onRestart }: Props) {
 
   async function toggleMcp(m: McpStatus, on: boolean) {
     setBusy(m.name);
+    // Flip the switch now; the connect round trip + refresh can take seconds
+    // and a switch that doesn't move reads as a dead click.
+    const prev = mcp;
+    setMcp((cur) =>
+      cur.map((x) =>
+        x.name === m.name ? { ...x, status: on ? "connected" : "disabled" } : x,
+      ),
+    );
     try {
       await (on
         ? mcpConnect(workspaceId, m.name)
         : mcpDisconnect(workspaceId, m.name));
       await refresh();
+    } catch (e) {
+      setMcp(prev);
+      setError(String(e));
     } finally {
       setBusy(null);
     }

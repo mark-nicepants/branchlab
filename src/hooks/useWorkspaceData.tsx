@@ -176,20 +176,29 @@ export function WorkspaceDataProvider({
     if (activeWorkspaceId) void requestGitRefresh(activeWorkspaceId);
   }, [activeWorkspaceId]);
 
-  return (
-    <Ctx.Provider
-      value={{
-        diffStats,
-        changes,
-        refreshChanges,
-        prByWorkspace,
-        sessionByWorkspace,
-        branchByWorkspace,
-      }}
-    >
-      {children}
-    </Ctx.Provider>
+  // Memoized like useProjects/useGitHub: the watcher pushes ~every 300 ms
+  // during a turn, and an inline object here would re-render every consumer
+  // (each sidebar row, every board card) even when nothing they read changed.
+  const value = useMemo<WorkspaceDataValue>(
+    () => ({
+      diffStats,
+      changes,
+      refreshChanges,
+      prByWorkspace,
+      sessionByWorkspace,
+      branchByWorkspace,
+    }),
+    [
+      diffStats,
+      changes,
+      refreshChanges,
+      prByWorkspace,
+      sessionByWorkspace,
+      branchByWorkspace,
+    ],
   );
+
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
 export function useWorkspaceData(): WorkspaceDataValue {

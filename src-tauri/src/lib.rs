@@ -28,6 +28,7 @@ use server::ServerManager;
 use setup::SetupManager;
 use supervisor::Supervisor;
 use tauri::Manager;
+use tauri_plugin_window_state::StateFlags;
 use watcher::GitWatcher;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -49,6 +50,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // Restore size/position/maximized — but never visibility: the window
+        // is configured hidden and the frontend shows it after first paint.
+        .plugin(
+            tauri_plugin_window_state::Builder::new().with_state_flags(StateFlags::all() - StateFlags::VISIBLE).build(),
+        )
         .setup(move |app| {
             // Persist the project registry and store worktrees under app data.
             let dir = app.path().app_data_dir()?;
@@ -105,6 +111,7 @@ pub fn run() {
             // SQLite transcript cache, the turn lifecycle, and the chat:* deltas.
             let chat = chat::manager::ChatManager::new(app.handle().clone(), dir.join("chat.db"))?;
             app.manage(chat.clone());
+            app.manage(chat::events::ChatSinks::default());
 
             let supervisor = Supervisor::new(app.handle().clone(), chat, github);
             supervisor.spawn();
@@ -143,6 +150,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             env::probe_environment,
+            env::opencode_upgrade,
             telemetry::telemetry_pageview,
             telemetry::telemetry_get_enabled,
             telemetry::telemetry_set_enabled,
@@ -211,6 +219,7 @@ pub fn run() {
             github::commands::github_refresh_review_inbox,
             github::commands::resync_github,
             chat::commands::chat_open,
+            chat::commands::chat_close,
             chat::commands::chat_todos,
             chat::commands::chat_history,
             chat::commands::chat_archive,

@@ -14,6 +14,8 @@
 // (tauri.conf.json) — with it on, WKWebView's native file-drop interception
 // swallows every dragover/drop inside the webview.
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -42,8 +44,7 @@ import {
 } from "../../lib/board";
 import { TaskCard, type DropSpot } from "./TaskCard";
 import { ArchiveDialog } from "./ArchiveDialog";
-import { TaskCreateDialog, type CreateState } from "./TaskCreateDialog";
-import { TaskEditDialog } from "./TaskEditDialog";
+import type { CreateState } from "./TaskCreateDialog";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import { useProjects } from "../../hooks/useProjects";
 import { hasOpenOverlay } from "../../lib/overlay";
@@ -60,6 +61,15 @@ import {
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
+
+// The task dialogs are behind a second click and carry the pickers/activity
+// feed; load them on demand so the board itself paints sooner.
+const TaskCreateDialog = lazy(() =>
+  import("./TaskCreateDialog").then((m) => ({ default: m.TaskCreateDialog })),
+);
+const TaskEditDialog = lazy(() =>
+  import("./TaskEditDialog").then((m) => ({ default: m.TaskEditDialog })),
+);
 
 interface Props {
   onOpenSession: (workspaceId: string) => void;
@@ -150,9 +160,7 @@ export function MyWorkScreen({
   /** Visible tasks per column, in board order (the keyboard grid). */
   const grid = useMemo(
     () =>
-      board.columns.map((c) =>
-        visibleTasks.filter((t) => t.columnId === c.id),
-      ),
+      board.columns.map((c) => visibleTasks.filter((t) => t.columnId === c.id)),
     [board.columns, visibleTasks],
   );
 
@@ -226,6 +234,20 @@ export function MyWorkScreen({
       });
     }
   }, [board]);
+
+  // Stable handlers for the cards: inline lambdas here would defeat
+  // memo(TaskCard) on every board render.
+  const onDragStateChange = useCallback(
+    (taskId?: string | null, spot?: DropSpot | null) => {
+      if (taskId !== undefined) setDragTaskId(taskId);
+      if (spot !== undefined) setDropSpot(spot);
+    },
+    [],
+  );
+  const onEdit = useCallback(
+    (t: Task) => setDialog({ mode: "edit", task: t }),
+    [],
+  );
 
   const quickAddSubtask = useCallback(
     (title: string, columnId: string) => {
@@ -390,9 +412,7 @@ export function MyWorkScreen({
               <DropdownMenuLabel>Project</DropdownMenuLabel>
               <DropdownMenuRadioGroup
                 value={projectFilter ?? "all"}
-                onValueChange={(v) =>
-                  setProjectFilter(v === "all" ? null : v)
-                }
+                onValueChange={(v) => setProjectFilter(v === "all" ? null : v)}
               >
                 <DropdownMenuRadioItem value="all">
                   All projects
@@ -426,12 +446,9 @@ export function MyWorkScreen({
               dragTaskId={dragTaskId}
               dropSpot={dropSpot?.columnId === col.id ? dropSpot : null}
               focusedId={focusedId}
-              onDragStateChange={(taskId, spot) => {
-                if (taskId !== undefined) setDragTaskId(taskId);
-                if (spot !== undefined) setDropSpot(spot);
-              }}
+              onDragStateChange={onDragStateChange}
               onMoveTask={moveTask}
-              onEdit={(t) => setDialog({ mode: "edit", task: t })}
+              onEdit={onEdit}
               onAdd={() => setDialog({ mode: "create", columnId: col.id })}
               onQuickAdd={
                 drillParentId
@@ -448,38 +465,40 @@ export function MyWorkScreen({
         </div>
       </div>
 
-      {dialog?.mode === "create" && (
-        <TaskCreateDialog
-          state={dialog}
-          projects={projects}
-          ctx={boardCtx}
-          columns={board.columns}
-          boardUnit={board.estimateUnit}
-          onClose={() => setDialog(null)}
-        />
-      )}
-      {dialog?.mode === "edit" && (
-        <TaskEditDialog
-          // Keyed by task id so switching to a parent/subtask resets all
-          // dialog-local state (drafts, pickers, activity feed).
-          key={dialog.task.id}
-          // Re-resolve on every snapshot so per-field commits render back live.
-          task={boardCtx.taskById.get(dialog.task.id) ?? dialog.task}
-          ctx={boardCtx}
-          boardUnit={board.estimateUnit}
-          projects={projects}
-          columns={board.columns}
-          workspaces={workspaceById}
-          sessions={sessionByWorkspace}
-          prs={prByWorkspace}
-          diffStats={diffStats}
-          onOpenSession={onOpenSession}
-          onStartTask={onStartTask}
-          onSwitchTask={(t) => setDialog({ mode: "edit", task: t })}
-          onShowShortcuts={() => setShortcutsOpen(true)}
-          onClose={() => setDialog(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {dialog?.mode === "create" && (
+          <TaskCreateDialog
+            state={dialog}
+            projects={projects}
+            ctx={boardCtx}
+            columns={board.columns}
+            boardUnit={board.estimateUnit}
+            onClose={() => setDialog(null)}
+          />
+        )}
+        {dialog?.mode === "edit" && (
+          <TaskEditDialog
+            // Keyed by task id so switching to a parent/subtask resets all
+            // dialog-local state (drafts, pickers, activity feed).
+            key={dialog.task.id}
+            // Re-resolve on every snapshot so per-field commits render back live.
+            task={boardCtx.taskById.get(dialog.task.id) ?? dialog.task}
+            ctx={boardCtx}
+            boardUnit={board.estimateUnit}
+            projects={projects}
+            columns={board.columns}
+            workspaces={workspaceById}
+            sessions={sessionByWorkspace}
+            prs={prByWorkspace}
+            diffStats={diffStats}
+            onOpenSession={onOpenSession}
+            onStartTask={onStartTask}
+            onSwitchTask={(t) => setDialog({ mode: "edit", task: t })}
+            onShowShortcuts={() => setShortcutsOpen(true)}
+            onClose={() => setDialog(null)}
+          />
+        )}
+      </Suspense>
       {shortcutsOpen && (
         <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />
       )}

@@ -18,9 +18,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-    PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigValueId, SessionNotification, SessionUpdate,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, CompactionStatus,
+    ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PermissionOptionKind, PlanEntryStatus,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigValueId, SessionId, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, StopReason, TextContent, Usage,
 };
 use agent_client_protocol::schema::ProtocolVersion;
@@ -36,15 +37,20 @@ use crate::util::LockExt;
 /// Start an `opencode acp` engine for a workspace. Returns immediately; the
 /// connection is established on the async runtime and reports readiness via an
 /// `EngineEvent::Ready` on `event_tx`. Events are tagged with `workspace_id`.
+///
+/// `resume` is a previously recorded ACP session id to continue (`session/resume`,
+/// no history replay — the transcript is already in SQLite); on any failure the
+/// engine falls back to `session/new`. `Ready` carries whichever id is live.
 pub fn spawn_engine(
     workspace_id: String,
     cwd: PathBuf,
+    resume: Option<String>,
     event_tx: mpsc::UnboundedSender<(String, EngineEvent)>,
 ) -> EngineHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
     let ws = workspace_id.clone();
     let task = tauri::async_runtime::spawn(async move {
-        if let Err(e) = run_connection(ws.clone(), cwd, event_tx.clone(), cmd_rx).await {
+        if let Err(e) = run_connection(ws.clone(), cwd, resume, event_tx.clone(), cmd_rx).await {
             let _ = event_tx.send((ws.clone(), EngineEvent::Error(e)));
         }
         let _ = event_tx.send((ws, EngineEvent::Closed));
@@ -55,6 +61,7 @@ pub fn spawn_engine(
 async fn run_connection(
     ws: String,
     cwd: PathBuf,
+    resume: Option<String>,
     event_tx: mpsc::UnboundedSender<(String, EngineEvent)>,
     cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
 ) -> Result<(), String> {
@@ -145,7 +152,7 @@ async fn run_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, move |conn: ConnectionTo<Agent>| async move {
-            run_loop(conn, cwd, loop_tx, loop_ws, cmd_rx, title_bufs).await
+            run_loop(conn, cwd, resume, loop_tx, loop_ws, cmd_rx, title_bufs).await
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -155,15 +162,39 @@ async fn run_connection(
 async fn run_loop(
     conn: ConnectionTo<Agent>,
     cwd: PathBuf,
+    resume: Option<String>,
     event_tx: mpsc::UnboundedSender<(String, EngineEvent)>,
     ws: String,
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
     title_bufs: Arc<Mutex<HashMap<String, String>>>,
 ) -> Result<(), agent_client_protocol::Error> {
-    conn.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
-    let ns = conn.send_request(NewSessionRequest::new(cwd.clone())).block_task().await?;
-    let session_id = ns.session_id.clone();
-    let config = ns.config_options.as_deref().map(map_config_options).unwrap_or_default();
+    // Advertise the (unstable) compaction capability so an agent that supports
+    // it sends CompactionUpdate instead of silently compacting. opencode 1.18
+    // doesn't yet; harmless to ask.
+    let caps =
+        ClientCapabilities::new().session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()));
+    conn.send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps)).block_task().await?;
+    // Continue the recorded session when we have one — same model/mode/context
+    // server-side, no replay (SQLite already holds the transcript). Any error
+    // (opencode restarted with a fresh store, unknown id) → session/new.
+    let mut resumed = None;
+    if let Some(id) = resume {
+        match conn.send_request(ResumeSessionRequest::new(id.clone(), cwd.clone())).block_task().await {
+            Ok(r) => {
+                crate::logf!("acp", "resumed ws={ws} session={id}");
+                resumed = Some((SessionId::new(id), r.config_options));
+            }
+            Err(e) => crate::logf!("acp", "resume FAILED ws={ws} session={id}: {e} — falling back to session/new"),
+        }
+    }
+    let (session_id, config_options) = match resumed {
+        Some(r) => r,
+        None => {
+            let ns = conn.send_request(NewSessionRequest::new(cwd.clone())).block_task().await?;
+            (ns.session_id, ns.config_options)
+        }
+    };
+    let config = config_options.as_deref().map(map_config_options).unwrap_or_default();
     crate::logf!(
         "acp",
         "ready ws={ws} session={} config_options=[{}]",
@@ -369,6 +400,15 @@ fn digest_update(u: SessionUpdate) -> EngineEvent {
         ),
         SessionUpdate::UsageUpdate(u) => EngineEvent::Context { used: u.used, size: u.size },
         SessionUpdate::ConfigOptionUpdate(c) => EngineEvent::ConfigAdvertised(map_config_options(&c.config_options)),
+        // Unstable compaction (not sent by opencode yet): only the terminal
+        // states are worth a transcript note; in-progress / summary chunks are
+        // dropped (they fall through to the assembler, which ignores them).
+        SessionUpdate::CompactionUpdate(c) if matches!(c.status, CompactionStatus::Completed) => {
+            EngineEvent::Notice("Context compacted.".into())
+        }
+        SessionUpdate::CompactionUpdate(c) if matches!(c.status, CompactionStatus::Failed) => {
+            EngineEvent::Notice("Context compaction failed.".into())
+        }
         other => EngineEvent::Update(Box::new(other)),
     }
 }
@@ -396,6 +436,9 @@ fn describe_update(u: &SessionUpdate) -> Option<String> {
         SessionUpdate::ConfigOptionUpdate(c) => format!("ConfigOptionUpdate options={}", c.config_options.len()),
         SessionUpdate::SessionInfoUpdate(s) => format!("SessionInfoUpdate title={:?}", s.title),
         SessionUpdate::UsageUpdate(u) => format!("UsageUpdate used={} size={}", u.used, u.size),
+        SessionUpdate::CompactionUpdate(c) => {
+            format!("CompactionUpdate id={} status={:?}", c.compaction_id.0, c.status)
+        }
         _ => "other".to_string(),
     })
 }
@@ -466,7 +509,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bl-acp-e2e-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, EngineEvent)>();
-        let handle = spawn_engine("ws-e2e".to_string(), dir.clone(), tx);
+        let handle = spawn_engine("ws-e2e".to_string(), dir.clone(), None, tx);
 
         tauri::async_runtime::block_on(async move {
             use tokio::time::{timeout, Duration};
@@ -526,6 +569,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Real e2e for session continuity: a second engine spawned with the first
+    /// one's session id must come back Ready on that SAME id (session/resume).
+    ///   cargo test --lib engine::acp::tests::resume_roundtrip -- --ignored --nocapture
+    #[test]
+    #[ignore = "spawns real `opencode acp`; run with --ignored"]
+    fn resume_roundtrip() {
+        use tokio::time::{timeout, Duration};
+        let dir = std::env::temp_dir().join(format!("bl-acp-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = |resume: Option<String>| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<(String, EngineEvent)>();
+            let handle = spawn_engine("resume".to_string(), dir.clone(), resume, tx);
+            let sid = tauri::async_runtime::block_on(async move {
+                while let Ok(Some((_ws, ev))) = timeout(Duration::from_secs(40), rx.recv()).await {
+                    match ev {
+                        EngineEvent::Ready { session_id, .. } => return session_id,
+                        EngineEvent::Error(e) => panic!("engine error before ready: {e}"),
+                        EngineEvent::Closed => panic!("engine closed before ready"),
+                        _ => {}
+                    }
+                }
+                panic!("no Ready within 40s")
+            });
+            drop(handle);
+            sid
+        };
+        let first = ready(None);
+        eprintln!("FIRST session={first}");
+        let second = ready(Some(first.clone()));
+        eprintln!("RESUMED session={second}");
+        assert_eq!(second, first, "resume must keep the session id");
+        let bogus = ready(Some("ses_does_not_exist".to_string()));
+        eprintln!("FALLBACK session={bogus}");
+        assert_ne!(bogus, "ses_does_not_exist", "unknown id must fall back to session/new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Real e2e for AI titles: a throwaway session on the same connection yields
     /// a non-empty title. Run:
     ///   cargo test --lib engine::acp::tests::title_roundtrip -- --ignored --nocapture
@@ -535,7 +615,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bl-acp-title-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, EngineEvent)>();
-        let handle = spawn_engine("title".to_string(), dir.clone(), tx);
+        let handle = spawn_engine("title".to_string(), dir.clone(), None, tx);
         tauri::async_runtime::block_on(async move {
             use tokio::time::{timeout, Duration};
             while let Ok(Some((_ws, ev))) = timeout(Duration::from_secs(40), rx.recv()).await {
@@ -569,7 +649,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bl-acp-effort-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, EngineEvent)>();
-        let handle = spawn_engine("effort".to_string(), dir.clone(), tx);
+        let handle = spawn_engine("effort".to_string(), dir.clone(), None, tx);
         tauri::async_runtime::block_on(async move {
             use tokio::time::{timeout, Duration};
             // Wait for Ready and pick a variant-capable model (an Opus).

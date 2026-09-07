@@ -514,8 +514,9 @@ impl Inner {
         if just_merged && d.is_worktree {
             // Auto-track: a "My work" card linked to this session moves to
             // its done column.
-            if self.app.state::<crate::tasks::TaskStore>().on_workspace_done(&d.id) {
-                let _ = self.app.emit("tasks:changed", self.app.state::<crate::tasks::TaskStore>().snapshot());
+            let tasks = self.app.state::<crate::tasks::TaskStore>();
+            if tasks.on_workspace_done(&d.id) {
+                crate::tasks::emit_changed(&self.app, &tasks);
             }
             if let Some(pr) = &status {
                 let text = format!("PR #{} was merged — this workspace can be deleted.", pr.number);
@@ -626,7 +627,7 @@ impl Inner {
             }
             let tasks = inner.app.state::<crate::tasks::TaskStore>();
             tasks.record_event(&task_id, "turn", "agent", &line);
-            let _ = inner.app.emit("tasks:changed", tasks.snapshot());
+            crate::tasks::emit_changed(&inner.app, &tasks);
         });
     }
 
@@ -661,7 +662,7 @@ impl Inner {
         registry.rename_workspace(&ws.id, &name);
         let ws = crate::project::Workspace { name: Some(name), ..ws };
         tasks.link_workspace(&task.id, &ws.id)?;
-        let _ = self.app.emit("tasks:changed", tasks.snapshot());
+        crate::tasks::emit_changed(&self.app, &tasks);
 
         let (mut display, mut sent) = tasks.kickoff_prompt(&task, project_name.as_deref());
         // Extra instructions from a /start comment ride the kickoff prompt.
@@ -739,7 +740,7 @@ impl Inner {
                 TurnStatus::AwaitingPermission => false,
             };
             if moved {
-                let _ = self.app.emit("tasks:changed", tasks.snapshot());
+                crate::tasks::emit_changed(&self.app, &tasks);
             }
         }
         self.emit_session(&ev.workspace_id);

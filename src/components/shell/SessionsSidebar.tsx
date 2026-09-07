@@ -68,7 +68,7 @@ import {
   Trash2,
   TriangleAlert,
 } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import { removeProject } from "../../lib/api";
@@ -78,8 +78,10 @@ import { onWorkspaceSetup } from "../../lib/events";
 import { offerMarkTaskDone } from "../../lib/taskDone";
 import {
   workspaceLabel,
+  type DiffStat,
   type PipelinePhase,
   type ProjectView,
+  type PrPayload,
   type PrStatus,
   type SessionPayload,
   type SetupState,
@@ -153,11 +155,20 @@ export function SessionsSidebar({
 }: Props) {
   const { projects, quickChats, refresh: refreshProjects } = useProjects();
   const { prefs, setPref } = usePreferences();
+  // Consumed here (not per row) so each memo'd WorkspaceRow gets just its own
+  // slices and bails when a watcher event touches some other workspace.
+  const { diffStats, sessionByWorkspace, prByWorkspace, branchByWorkspace } =
+    useWorkspaceData();
   const updateAvailable = useAppUpdate().availableVersion !== null;
   const [renaming, setRenaming] = useState<Workspace | null>(null);
   const [renameValue, setRenameValue] = useState("");
   // Workspaces whose removeWorkspace call is in flight (teardown can take ~30s).
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
+  // Project whose removeProject call is in flight — the click is acknowledged
+  // (spinner on the group header) before the backend round-trip.
+  const [removingProjectId, setRemovingProjectId] = useState<string | null>(
+    null,
+  );
   // Live setup-state overlay over the registry data (cleared on success).
   const [setupOverlay, setSetupOverlay] = useState<Map<string, SetupState>>(
     new Map(),
@@ -209,19 +220,36 @@ export function SessionsSidebar({
     });
   }
 
-  async function deleteWorkspace(w: Workspace) {
-    setDeleting(w.id, true);
-    await deleteWorkspaceWithConfirm(w.id, (unlinked) => {
-      void refreshProjects();
-      toast.success(`Deleted workspace ${workspaceLabel(w)}`);
-      offerMarkTaskDone(unlinked);
-    });
-    setDeleting(w.id, false);
-  }
+  // Row callbacks are stable (useCallback, taking the workspace as an
+  // argument) so memo(WorkspaceRow) can bail on unrelated re-renders.
+  const deleteWorkspace = useCallback(
+    async (w: Workspace) => {
+      setDeleting(w.id, true);
+      await deleteWorkspaceWithConfirm(w.id, (unlinked) => {
+        void refreshProjects();
+        toast.success(`Deleted workspace ${workspaceLabel(w)}`);
+        offerMarkTaskDone(unlinked);
+      });
+      setDeleting(w.id, false);
+    },
+    [refreshProjects],
+  );
 
-  function startRename(w: Workspace) {
+  const startRename = useCallback((w: Workspace) => {
     setRenameValue(workspaceLabel(w));
     setRenaming(w);
+  }, []);
+
+  async function removeProjectPending(id: string) {
+    setRemovingProjectId(id);
+    try {
+      await removeProject(id);
+      await refreshProjects();
+    } catch (e) {
+      toast.error("Could not remove project", { description: String(e) });
+    } finally {
+      setRemovingProjectId(null);
+    }
   }
 
   function saveRename() {
@@ -230,11 +258,16 @@ export function SessionsSidebar({
     setRenaming(null);
   }
 
-  function openIn(w: Workspace, app?: string) {
+  const openIn = useCallback((w: Workspace, app?: string) => {
     (app ? openPathWith(w.path, app) : revealPath(w.path)).catch((e) =>
       toast.error("Could not open", { description: String(e) }),
     );
-  }
+  }, []);
+
+  const removeQuickChat = useCallback(
+    (w: Workspace) => onRemoveQuickChat(w.id),
+    [onRemoveQuickChat],
+  );
 
   const q = filter.trim().toLowerCase();
   const matches = (w: Workspace) =>
@@ -383,9 +416,13 @@ export function SessionsSidebar({
                     selected={w.id === selectedWorkspaceId}
                     deleting={deletingIds.has(w.id)}
                     setup={setupOverlay.get(w.id) ?? w.setup}
-                    onSelect={() => onSelectWorkspace(w)}
-                    onDelete={() => onRemoveQuickChat(w.id)}
-                    onRename={() => startRename(w)}
+                    diffStat={diffStats[w.id]}
+                    session={sessionByWorkspace[w.id]}
+                    pr={prByWorkspace[w.id]}
+                    branch={branchByWorkspace[w.id]}
+                    onSelect={onSelectWorkspace}
+                    onDelete={removeQuickChat}
+                    onRename={startRename}
                     terminalApp={prefs.terminalApp}
                     editorApp={prefs.editorApp}
                     onOpenIn={openIn}
@@ -409,6 +446,7 @@ export function SessionsSidebar({
                 icon={<Folder className="size-4" />}
                 label={p.name}
                 collapsed={collapsed.has(p.id) && !q}
+                busy={removingProjectId === p.id}
                 onToggle={() => toggleCollapsed(p.id)}
                 actions={
                   <>
@@ -458,15 +496,8 @@ export function SessionsSidebar({
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
                           variant="destructive"
-                          onClick={() =>
-                            void removeProject(p.id)
-                              .then(refreshProjects)
-                              .catch((e) =>
-                                toast.error("Could not remove project", {
-                                  description: String(e),
-                                }),
-                              )
-                          }
+                          disabled={removingProjectId !== null}
+                          onClick={() => void removeProjectPending(p.id)}
                         >
                           <Trash2 className="size-4" /> Remove project
                         </DropdownMenuItem>
@@ -487,9 +518,13 @@ export function SessionsSidebar({
                       selected={w.id === selectedWorkspaceId}
                       deleting={deletingIds.has(w.id)}
                       setup={setupOverlay.get(w.id) ?? w.setup}
-                      onSelect={() => onSelectWorkspace(w)}
-                      onDelete={() => void deleteWorkspace(w)}
-                      onRename={() => startRename(w)}
+                      diffStat={diffStats[w.id]}
+                      session={sessionByWorkspace[w.id]}
+                      pr={prByWorkspace[w.id]}
+                      branch={branchByWorkspace[w.id]}
+                      onSelect={onSelectWorkspace}
+                      onDelete={deleteWorkspace}
+                      onRename={startRename}
                       terminalApp={prefs.terminalApp}
                       editorApp={prefs.editorApp}
                       onOpenIn={openIn}
@@ -594,6 +629,7 @@ function SidebarGroup({
   icon,
   label,
   collapsed,
+  busy,
   onToggle,
   actions,
   children,
@@ -601,6 +637,8 @@ function SidebarGroup({
   icon: React.ReactNode;
   label: string;
   collapsed: boolean;
+  /** A backend call on the group is in flight: spinner in the icon slot. */
+  busy?: boolean;
   onToggle: () => void;
   actions?: React.ReactNode;
   children: React.ReactNode;
@@ -610,7 +648,12 @@ function SidebarGroup({
       {/* Same pill geometry as the top NavRows (8px inset each side,
           px-2.5 py-1.5) so project rows and nav rows read as one family;
           the icon column and text column stay aligned with the nav. */}
-      <div className="group/project mx-1 flex h-8 min-w-0 items-center rounded-md px-2.5 hover:bg-sidebar-accent/60">
+      <div
+        className={cn(
+          "group/project mx-1 flex h-8 min-w-0 items-center rounded-md px-2.5 hover:bg-sidebar-accent/60",
+          busy && "pointer-events-none opacity-60",
+        )}
+      >
         {/* gap-2.5 matches the top nav rows so header text sits in the same
             column as "Home" / "Search". */}
         <button
@@ -618,7 +661,9 @@ function SidebarGroup({
           onClick={onToggle}
         >
           <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
-            {collapsed ? (
+            {busy ? (
+              <Loader2 className="size-4 animate-spin" aria-label="Removing…" />
+            ) : collapsed ? (
               // A collapsed group always shows the chevron — its state should
               // be visible without hovering.
               <ChevronRight className="size-4" />
@@ -766,11 +811,17 @@ function PrChip({ pr }: { pr: PrStatus }) {
   );
 }
 
-function WorkspaceRow({
+// memo'd: the parent re-renders on every watcher push, but a row only needs
+// to when its own slices (or selection/deletion state) change.
+const WorkspaceRow = memo(function WorkspaceRow({
   workspace: w,
   selected,
   deleting,
   setup,
+  diffStat: stat,
+  session,
+  pr: prPayload,
+  branch,
   onSelect,
   onDelete,
   onRename,
@@ -784,22 +835,18 @@ function WorkspaceRow({
   deleting: boolean;
   /** Registry setup state, overlaid with live `workspace:setup` events. */
   setup: SetupState;
-  onSelect: () => void;
-  onDelete: () => void;
-  onRename: () => void;
+  /** This row's slices of useWorkspaceData (undefined until pushed). */
+  diffStat?: DiffStat;
+  session?: SessionPayload;
+  pr?: PrPayload;
+  branch?: string;
+  onSelect: (w: Workspace) => void;
+  onDelete: (w: Workspace) => void;
+  onRename: (w: Workspace) => void;
   terminalApp?: string;
   editorApp?: string;
   onOpenIn?: (w: Workspace, app?: string) => void;
 }) {
-  const {
-    diffStats: stats,
-    sessionByWorkspace,
-    prByWorkspace,
-    branchByWorkspace,
-  } = useWorkspaceData();
-  const stat = stats[w.id];
-  const session = sessionByWorkspace[w.id];
-  const prPayload = prByWorkspace[w.id];
   const pr = prPayload?.status ?? null;
   const isQuickChat = w.kind === "QuickChat";
 
@@ -821,7 +868,7 @@ function WorkspaceRow({
     );
   // Row 1 is identity: the live checked-out branch (the agent may rename it),
   // else the registry branch, else the label for quick chats.
-  const primary = branchByWorkspace[w.id] ?? w.branch ?? workspaceLabel(w);
+  const primary = branch ?? w.branch ?? workspaceLabel(w);
   // Row 2 is status: PR chip + AI activity + the AI-generated name (secondary).
   // Quiet rows (nothing to say) stay single-line. With both a PR chip and an
   // active AI label there's no useful room left — the name yields until the
@@ -849,7 +896,7 @@ function WorkspaceRow({
       label: "Open in IDE",
       onClick: () => onOpenIn?.(w, editorApp),
     },
-    { icon: Pencil, label: "Rename", onClick: onRename },
+    { icon: Pencil, label: "Rename", onClick: () => onRename(w) },
     {
       icon: Trash2,
       label: isQuickChat
@@ -857,7 +904,7 @@ function WorkspaceRow({
         : w.kind === "Base"
           ? "Delete base workspace"
           : "Delete session",
-      onClick: onDelete,
+      onClick: () => onDelete(w),
       destructive: true,
     },
   ];
@@ -873,7 +920,7 @@ function WorkspaceRow({
     >
       <button
         className="flex w-full min-w-0 flex-col gap-0.5 px-2 py-1.5 text-left"
-        onClick={onSelect}
+        onClick={() => onSelect(w)}
       >
         {/* On hover, row 1 yields space to the (absolute) ⋮ so the diff slides
             left instead of being overlapped — the mock's slide-in. */}
@@ -971,7 +1018,7 @@ function WorkspaceRow({
       </ContextMenuContent>
     </ContextMenu>
   );
-}
+});
 
 function NewSessionMenu({
   projects,

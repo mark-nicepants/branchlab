@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- BranchLab checks the installed opencode version at startup and shows an
+  "Update opencode to version x.y.z" prompt with a one-click "Update now" when
+  it is older than the version BranchLab is tested against.
+- Switching back to a recently used workspace is instant and keeps its scroll
+  position, expanded steps and loaded diffs (the last three stay mounted).
+- The window remembers its size and position between launches.
+- The in-app updater shows download progress.
+- Tool calls show the agent's programmatic tool name and a "Context compacted"
+  note appears when the agent reports compaction — once opencode's ACP server
+  starts sending them (inert today).
+
+### Changed
+
+- After an app restart or engine restart the agent resumes its previous
+  OpenCode session, so it keeps its context instead of starting blank. "Clear
+  context" still starts a fresh session.
+- Chat updates reach the window over a dedicated ordered channel per workspace
+  instead of the global event bus.
+- The chat stays responsive on long transcripts: streaming tokens and typing
+  in the composer no longer re-render (and re-parse the markdown of) every
+  earlier message, and opening a workspace paints immediately and fills the
+  transcript in without freezing the window.
+- Creating a workspace, quick chat or PR checkout, removing a project,
+  discarding a file and toggling an MCP server now acknowledge the click at
+  once (spinner / loading toast / optimistic state) instead of waiting for the
+  backend.
+- Stop, model/effort changes, permission answers, renames, project edits and
+  board changes no longer run on the UI thread, so they can't stall the window
+  while a reply is streaming.
+- Streaming updates are coalesced to ~30 per second and the file watcher does
+  less git work per change, cutting CPU use during long agent turns.
+- The Changes tab re-reads only the files whose diff actually changed instead
+  of every file on each update.
+- Faster startup: settings, the My work board and dialogs load on first use,
+  and an unused bundled font was removed.
+
 ## [0.4.0] - 2026-08-30
 
 ### Added
