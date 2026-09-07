@@ -81,6 +81,22 @@ pub async fn chat_history(
         .map_err(|e| e.to_string())?
 }
 
+/// The full tool block behind a `light: true` snapshot block (output, diff,
+/// raw_output). Live turn first, then SQLite. Async: SQLite read via
+/// spawn_blocking, off the main thread.
+#[tauri::command]
+pub async fn chat_block_detail(
+    workspace_id: String,
+    entry_seq: i64,
+    block_id: String,
+    chat: State<'_, ChatManager>,
+) -> Result<crate::chat::model::ToolBlock, String> {
+    let chat = chat.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || chat.block_detail(&workspace_id, entry_seq, &block_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Send a user message. `display` is shown in the UI; `sent` is what the AI
 /// receives (they differ for slash/lifecycle/init/skill injection). Async:
 /// send() writes to SQLite (and may spawn an engine) — spawn_blocking keeps
@@ -186,6 +202,34 @@ pub async fn chat_new_session(
     };
     let chat = chat.inner().clone();
     tauri::async_runtime::spawn_blocking(move || chat.new_session(&workspace_id, &cwd, reason))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Steer a running subagent (a `task` tool's child session) with a user
+/// message. `session_id` is `ToolBlock.subagent.sessionId`.
+#[tauri::command]
+pub async fn chat_subagent_send(
+    workspace_id: String,
+    session_id: String,
+    text: String,
+    chat: State<'_, ChatManager>,
+) -> Result<(), String> {
+    let chat = chat.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || chat.subagent_send(&workspace_id, &session_id, text))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Cancel a running subagent; its parent `task` call then ends as cancelled.
+#[tauri::command]
+pub async fn chat_subagent_cancel(
+    workspace_id: String,
+    session_id: String,
+    chat: State<'_, ChatManager>,
+) -> Result<(), String> {
+    let chat = chat.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || chat.subagent_cancel(&workspace_id, &session_id))
         .await
         .map_err(|e| e.to_string())?
 }

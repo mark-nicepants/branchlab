@@ -30,9 +30,11 @@ import type {
   SidebarWorkspace,
   SuggestedPlan,
   Todo,
+  ToolBlock,
   ToolsStatus,
   TurnOrigin,
   Workspace,
+  UsagePayload,
 } from "./types";
 
 /** Probe PATH for the external tools BranchLab depends on (opencode, git). */
@@ -330,6 +332,20 @@ export function chatHistory(
   return invoke<ChatSnapshot>("chat_history", { workspaceId, beforeSeq });
 }
 
+/** The full tool block (heavy `output`/`rawOutput`/`diff` included) behind a
+ *  light one from a snapshot — top-level or nested in a subagent. */
+export function chatBlockDetail(
+  workspaceId: string,
+  entrySeq: number,
+  blockId: string,
+): Promise<ToolBlock> {
+  return invoke<ToolBlock>("chat_block_detail", {
+    workspaceId,
+    entrySeq,
+    blockId,
+  });
+}
+
 /** Send a user message. `display` is shown; `sent` goes to the AI. */
 export function chatSend(args: {
   workspaceId: string;
@@ -369,6 +385,23 @@ export function chatGenerateTitle(
 /** Abort the in-flight turn for a workspace. */
 export function chatAbort(workspaceId: string): Promise<void> {
   return invoke<void>("chat_abort", { workspaceId });
+}
+
+/** Steer a running subagent: send `text` as a user message into its session. */
+export function chatSubagentSend(
+  workspaceId: string,
+  sessionId: string,
+  text: string,
+): Promise<void> {
+  return invoke<void>("chat_subagent_send", { workspaceId, sessionId, text });
+}
+
+/** Stop a running subagent session. */
+export function chatSubagentCancel(
+  workspaceId: string,
+  sessionId: string,
+): Promise<void> {
+  return invoke<void>("chat_subagent_cancel", { workspaceId, sessionId });
 }
 
 /** Change a session config option (model / thinking level / mode) by id +
@@ -679,3 +712,15 @@ export function listProjectIssues(
   return invoke<IssueSummary[]>("list_project_issues", { projectId });
 }
 
+
+// ── Provider usage limits (events via `usage:limits`) ──
+
+/** Cached usage snapshot for every attached provider (fetches if empty). */
+export function usageSnapshot(): Promise<UsagePayload> {
+  return invoke<UsagePayload>("usage_snapshot");
+}
+
+/** Force a re-fetch of every provider's limits. Rejects with a message on failure. */
+export function usageRefresh(): Promise<UsagePayload> {
+  return invoke<UsagePayload>("usage_refresh");
+}

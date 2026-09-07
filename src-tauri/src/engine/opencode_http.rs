@@ -110,7 +110,7 @@ async fn post(base: &str, path: &str) -> Result<(), String> {
 }
 
 /// Minimal percent-encoding for an MCP server name in a URL path segment.
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),

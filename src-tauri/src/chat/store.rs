@@ -27,7 +27,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::chat::model::{Conversation, Entry, SessionReason, TurnStatus};
+use crate::chat::model::{bound_blocks, Conversation, Entry, SessionReason, TurnStatus};
 
 /// Current on-disk schema version, stamped into SQLite's `user_version`.
 /// Bump it when the schema changes and migrate from the stored value.
@@ -99,7 +99,70 @@ impl ChatDb {
         if found != SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(|e| e.to_string())?;
         }
+        // The 400 ms streaming flush rewrites the whole entry, so a 544 MB
+        // entry once grew a 1.1 GB WAL: cap the WAL file (truncated on
+        // checkpoint). The repair of such rows runs in the background after
+        // open (`ChatManager::new`) — not here, where it would block first paint.
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024).map_err(|e| e.to_string())?;
         Ok(Self { conn })
+    }
+
+    // ── Repair ─────────────────────────────────────────────────────────────
+    //
+    // Entries written before payload bounding existed (`ToolBlock::
+    // bound_payloads`) can be hundreds of MB. Three steps so the caller can
+    // hold the store mutex per ROW, not for the whole pass: a concurrent
+    // `chat_open` waits on one rewrite, not a multi-second scan.
+
+    /// Seqs of rows that can only be unbounded engine payloads. Anything
+    /// legitimately this large is re-parsed on every launch and left alone —
+    /// cheap once the table is small.
+    ///
+    /// ponytail: an index-less `length(data)` scan every launch; a one-shot
+    /// SCHEMA_VERSION migration if the table ever grows past a few thousand rows.
+    pub fn oversized_seqs(&self) -> Result<Vec<i64>, String> {
+        self.conn
+            .prepare("SELECT seq FROM entries WHERE length(data) > ?1")
+            .and_then(|mut st| st.query_map([REPAIR_MIN_BYTES], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Bound one entry's tool payloads in place; returns bytes saved (0 when
+    /// nothing changed). A row that fails to parse is logged and skipped — a
+    /// repair must never take the store down.
+    pub fn repair_entry(&self, seq: i64) -> Result<u64, String> {
+        let data: String = self
+            .conn
+            .query_row("SELECT data FROM entries WHERE seq = ?1", [seq], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut entry: Entry = match serde_json::from_str(&data) {
+            Ok(e) => e,
+            Err(e) => {
+                crate::logf!("store", "repair: entry seq={seq} unparseable, skipped: {e}");
+                return Ok(0);
+            }
+        };
+        let Entry::Assistant(a) = &mut entry else { return Ok(0) };
+        if !bound_blocks(&mut a.blocks) {
+            return Ok(0);
+        }
+        entry.set_seq(seq);
+        let slim = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+        self.conn
+            .execute("UPDATE entries SET data = ?2 WHERE seq = ?1", params![seq, slim])
+            .map_err(|e| e.to_string())?;
+        Ok((data.len() - slim.len()) as u64)
+    }
+
+    /// Reclaim space after a repair: VACUUM only when it freed real space (it
+    /// rewrites the file — seconds on a GB-scale db), then truncate the WAL.
+    pub fn compact(&self, saved: u64) -> Result<(), String> {
+        if saved > 100 * 1024 * 1024 {
+            let t = std::time::Instant::now();
+            self.conn.execute_batch("VACUUM").map_err(|e| e.to_string())?;
+            crate::logf!("store", "vacuum after repair freed {saved} bytes: {} ms", t.elapsed().as_millis());
+        }
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(|e| e.to_string())
     }
 
     // ── Conversations ──────────────────────────────────────────────────────
@@ -261,6 +324,18 @@ impl ChatDb {
         )
     }
 
+    /// One entry by `seq`, scoped to its conversation (the `chat_block_detail`
+    /// path — seq is a global rowid, so the scope check keeps a workspace from
+    /// reading another's transcript).
+    pub fn get_entry(&self, conversation_id: &str, seq: i64) -> Result<Option<Entry>, String> {
+        Ok(self
+            .query_entries(
+                "SELECT seq, data FROM entries WHERE conversation_id = ?1 AND seq = ?2",
+                params![conversation_id, seq],
+            )?
+            .pop())
+    }
+
     fn query_entries(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Entry>, String> {
         let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt
@@ -309,6 +384,9 @@ impl ChatDb {
         Ok(n)
     }
 }
+
+/// Row size above which `oversized_seqs` reports an entry for repair.
+const REPAIR_MIN_BYTES: i64 = 256 * 1024;
 
 /// The serde-derived wire string of a unit enum variant (the same string the
 /// entry's JSON blob uses, so the queryable columns can never drift from it).
@@ -534,6 +612,108 @@ mod tests {
             assert_eq!(entries[0].entry_id(), "u1");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_shrinks_oversized_entries_and_truncates_the_wal() {
+        use crate::chat::model::{ToolBlock, ToolStatus};
+        let dir = std::env::temp_dir().join(format!("branchlab-chat-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chat.db");
+        let wal = dir.join("chat.db-wal");
+        let diagnostics = serde_json::json!({ "src/a.rs": vec!["error: x"; 40_000] });
+        let fat = Block::Tool(Box::new(ToolBlock {
+            block_id: "b1".into(),
+            call_id: "c1".into(),
+            name: "edit".into(),
+            title: None,
+            status: ToolStatus::Completed,
+            input: serde_json::json!({ "filePath": "src/a.rs" }),
+            output: Some("ok".into()),
+            diff: None,
+            locations: vec![],
+            raw_output: Some(serde_json::json!({ "exitCode": 0, "metadata": { "diagnostics": diagnostics } })),
+            started_at: None,
+            ended_at: None,
+            subagent: None,
+            summary: None,
+            light: false,
+        }));
+        let size = |db: &ChatDb| -> i64 {
+            db.conn.query_row("SELECT length(data) FROM entries WHERE entry_id = 'a1'", [], |r| r.get(0)).unwrap()
+        };
+        {
+            let db = ChatDb::open(&path).unwrap();
+            conv(&db);
+            db.insert_entry("conv-1", &assistant("a1", TurnStatus::Completed, vec![fat])).unwrap();
+            assert!(size(&db) > REPAIR_MIN_BYTES, "fixture must exceed the repair threshold");
+            assert!(std::fs::metadata(&wal).unwrap().len() > 0, "the insert lives in the WAL");
+        }
+        let db = ChatDb::open(&path).unwrap();
+        // The background job in `ChatManager::new` runs exactly this sequence.
+        let seqs = db.oversized_seqs().unwrap();
+        assert_eq!(seqs.len(), 1);
+        let saved: u64 = seqs.iter().map(|&s| db.repair_entry(s).unwrap()).sum();
+        assert!(saved > 0);
+        db.compact(saved).unwrap();
+        assert!(size(&db) < REPAIR_MIN_BYTES, "diagnostics stripped");
+        assert!(db.oversized_seqs().unwrap().is_empty(), "nothing left to repair");
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "WAL truncated by compact");
+        match &db.recent_entries("conv-1", 1).unwrap()[0] {
+            Entry::Assistant(a) => match &a.blocks[0] {
+                Block::Tool(t) => {
+                    assert_eq!(t.raw_output, Some(serde_json::json!({ "exitCode": 0, "metadata": {} })));
+                    assert_eq!(t.output.as_deref(), Some("ok"), "the rest of the block is intact");
+                }
+                _ => panic!("expected tool"),
+            },
+            _ => panic!("expected assistant"),
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Perf rig against a real chat.db copy (never the live one):
+    /// `BL_BENCH_DB=/path/copy.db cargo test --lib bench_open -- --ignored --nocapture`.
+    /// Times what `chat_open` does for the heaviest known conversation: open
+    /// (incl. any repair), the page read, and the JSON that IPC ships.
+    #[test]
+    #[ignore]
+    fn bench_open() {
+        let Ok(path) = std::env::var("BL_BENCH_DB") else { return };
+        let conv = std::env::var("BL_BENCH_CONV").unwrap_or_else(|_| "01M1XRDXE5JKNVFVSMZZ8SDDSG".into());
+        let size = |suffix: &str| std::fs::metadata(format!("{path}{suffix}")).map(|m| m.len()).unwrap_or(0);
+        eprintln!("file before: db={} wal={}", size(""), size("-wal"));
+        let t = std::time::Instant::now();
+        let db = ChatDb::open(Path::new(&path)).unwrap();
+        eprintln!("open (first): {} ms", t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let seqs = db.oversized_seqs().unwrap();
+        let saved: u64 = seqs.iter().map(|&s| db.repair_entry(s).unwrap()).sum();
+        db.compact(saved).unwrap();
+        eprintln!(
+            "background repair: {} rows, saved {saved} bytes in {} ms; file after: db={} wal={}",
+            seqs.len(),
+            t.elapsed().as_millis(),
+            size(""),
+            size("-wal")
+        );
+        drop(db);
+        let t = std::time::Instant::now();
+        let db = ChatDb::open(Path::new(&path)).unwrap();
+        eprintln!("open (second): {} ms", t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let entries = db.recent_entries(&conv, 50).unwrap();
+        let blocks: usize = entries.iter().map(|e| if let Entry::Assistant(a) = e { a.blocks.len() } else { 0 }).sum();
+        eprintln!("recent_entries(50): {} ms, {} entries, {} blocks", t.elapsed().as_millis(), entries.len(), blocks);
+        let t = std::time::Instant::now();
+        let full = serde_json::to_string(&entries).unwrap();
+        eprintln!("to_string full: {} ms, {} bytes", t.elapsed().as_millis(), full.len());
+        let mut entries = entries;
+        let t = std::time::Instant::now();
+        crate::chat::model::lighten_entries(&mut entries);
+        let light = serde_json::to_string(&entries).unwrap();
+        eprintln!("lighten + to_string light: {} ms, {} bytes", t.elapsed().as_millis(), light.len());
     }
 
     #[test]

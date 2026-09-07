@@ -25,3 +25,4 @@ dist-release
 *.sw?
 .playwright-mcp
 dist-bench
+public/bench-fixtures

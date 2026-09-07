@@ -5,7 +5,9 @@ import {
   describeTool,
   diffStats,
   fmtDuration,
+  subagentStepCount,
   toolOutcome,
+  workMeta,
   type ToolKind,
   type ToolOutcome,
 } from "@/lib/toolDisplay";
@@ -17,9 +19,10 @@ import {
   Lock,
   MessageSquare,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type {
@@ -27,14 +30,22 @@ import type {
   Block,
   ChatPermissionEvent,
   SetupStep,
+  SubagentView,
   SystemEntry,
   ToolBlock,
   UserEntry,
 } from "../lib/types";
-import { retrySetup } from "../lib/api";
+import {
+  chatBlockDetail,
+  chatSubagentCancel,
+  chatSubagentSend,
+  retrySetup,
+} from "../lib/api";
+import { segmentBlocks, type TurnSegment } from "../lib/turnSegments";
 import { toast } from "sonner";
 import { UnifiedDiff } from "./DiffBody";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 
 // Module-level so memoized views see stable props: an inline `[remarkGfm]` or
 // `components={{...}}` literal is a fresh object per render, which makes
@@ -106,16 +117,20 @@ function SectionCard({
   onHeaderClick,
   footer,
   children,
+  ...attrs
 }: {
   header: React.ReactNode;
   onHeaderClick?: () => void;
   footer?: React.ReactNode;
   children?: React.ReactNode;
-}) {
+} & React.HTMLAttributes<HTMLDivElement>) {
   const headerClass =
     "flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground";
   return (
-    <div className="w-full min-w-0 overflow-hidden rounded-xl border border-border bg-card text-sm">
+    <div
+      {...attrs}
+      className="w-full min-w-0 overflow-hidden rounded-xl border border-border bg-card text-sm"
+    >
       {onHeaderClick ? (
         <button
           onClick={onHeaderClick}
@@ -384,20 +399,6 @@ function SetupStepRow({ step }: { step: SetupStep }) {
 // The work section itself is open by default (the live step catches the eye);
 // its header carries the turn summary so collapsing it loses no orientation.
 
-/** Whether a block is "work" (a step row) vs. prose. */
-function isWorkBlock(b: Block): boolean {
-  return b.type === "reasoning" || b.type === "tool";
-}
-
-/** Todo-list updates render in the ActiveTodoStrip above the composer, not the transcript. */
-function isTodoTool(b: Block): boolean {
-  if (b.type !== "tool") return false;
-  const input = (b.input ?? {}) as Record<string, unknown>;
-  return (
-    input.todos !== undefined || b.name === "todowrite" || b.name === "todo"
-  );
-}
-
 const str = (v: unknown): string | undefined =>
   typeof v === "string" ? v : undefined;
 
@@ -422,10 +423,14 @@ function ToolOutcomeView({ outcome }: { outcome: ToolOutcome }) {
 
 interface TurnViewProps {
   entry: AssistantEntry;
+  /** Needed by subagent steps to steer/stop the child session. */
+  workspaceId?: string;
   /** Pending permission requests belonging to this entry (by entrySeq). */
   permissions?: ChatPermissionEvent[];
   onAnswerPermission?: (requestId: string, optionId: string | null) => void;
 }
+
+const stepsLabel = (n: number) => `${n} step${n === 1 ? "" : "s"}`;
 
 /**
  * Renders one assistant turn: the work section (step rows, open by default),
@@ -434,21 +439,28 @@ interface TurnViewProps {
  */
 export const AssistantTurnView = memo(function AssistantTurnView({
   entry,
+  workspaceId,
   permissions = [],
   onAnswerPermission,
 }: TurnViewProps) {
-  const { work, prose } = useMemo(
-    () => ({
-      work: entry.blocks.filter(isWorkBlock).filter((b) => !isTodoTool(b)),
-      prose: entry.blocks.filter((b) => !isWorkBlock(b)),
-    }),
-    [entry.blocks],
+  // Work and prose interleave in transcript order (see lib/turnSegments): a
+  // mid-turn message closes the current work section and later steps open a
+  // new one below it, instead of being appended above the message.
+  const segments = useMemo(() => segmentBlocks(entry.blocks), [entry.blocks]);
+  const lastWork = segments.reduce<TurnSegment | null>(
+    (acc, s) => (s.kind === "work" ? s : acc),
+    null,
   );
   const failed = entry.status === "failed";
+  const live =
+    entry.status === "queued" ||
+    entry.status === "streaming" ||
+    entry.status === "awaitingPermission";
   const duration = entry.endedAt ? entry.endedAt - entry.startedAt : null;
-  // Permissions whose tool call isn't (yet) a block render at the section end.
+  // Permissions whose tool call isn't (yet) a block render at the end of the
+  // last work section (or standalone when there is none).
   const workCallIds = new Set(
-    work.filter((b) => b.type === "tool").map((b) => b.callId),
+    entry.blocks.filter((b) => b.type === "tool").map((b) => b.callId),
   );
   const orphanPerms = permissions.filter(
     (p) => !p.toolCallId || !workCallIds.has(p.toolCallId),
@@ -456,16 +468,28 @@ export const AssistantTurnView = memo(function AssistantTurnView({
 
   return (
     <>
-      {work.length > 0 && (
-        <WorkSection
-          entry={entry}
-          work={work}
-          permissions={permissions}
-          orphanPerms={orphanPerms}
-          onAnswerPermission={onAnswerPermission}
-        />
+      {segments.map((seg) =>
+        seg.kind === "prose" ? (
+          <ProseBlock key={seg.block.blockId} block={seg.block} />
+        ) : (
+          // Only the last section of a turn is live / carries the turn
+          // summary and duration; earlier ones are finished runs behind a
+          // message.
+          <WorkSection
+            key={seg.blocks[0].blockId}
+            work={seg.blocks}
+            live={seg === lastWork && live}
+            headline={seg === lastWork ? entry.summary.headline : ""}
+            duration={seg === lastWork ? duration : null}
+            workspaceId={workspaceId}
+            entrySeq={entry.seq}
+            permissions={permissions}
+            orphanPerms={seg === lastWork ? orphanPerms : []}
+            onAnswerPermission={onAnswerPermission}
+          />
+        ),
       )}
-      {work.length === 0 &&
+      {!lastWork &&
         orphanPerms.map((p) => (
           <PermissionCard
             key={p.requestId}
@@ -473,9 +497,6 @@ export const AssistantTurnView = memo(function AssistantTurnView({
             onAnswer={onAnswerPermission}
           />
         ))}
-      {prose.map((b) => (
-        <ProseBlock key={b.blockId} block={b} />
-      ))}
       {failed && (
         <div className="text-xs text-destructive">
           The turn ended with an error.
@@ -499,52 +520,51 @@ export const AssistantTurnView = memo(function AssistantTurnView({
   );
 });
 
-/** The turn's work: a summary header (always open by default) over step rows. */
+const NO_PERMS: ChatPermissionEvent[] = [];
+
+/** One run of work: a summary header over step rows. Opens by default only
+ *  when mounted live (the running step catches the eye) and stays as it is
+ *  when the turn finishes; a run that is already finished when it mounts
+ *  starts collapsed — a long session opens as a list of one-line headers
+ *  instead of hundreds of step rows. The user's toggle wins for as long as
+ *  the section stays mounted. Entry-agnostic so a subagent's transcript
+ *  renders with the same card: the caller says whether this run is live and
+ *  what it's headlined. */
 function WorkSection({
-  entry,
   work,
-  permissions,
-  orphanPerms,
+  live,
+  headline: summary = "",
+  duration = null,
+  workspaceId,
+  entrySeq,
+  permissions = NO_PERMS,
+  orphanPerms = NO_PERMS,
   onAnswerPermission,
 }: {
-  entry: AssistantEntry;
   work: Block[];
-  permissions: ChatPermissionEvent[];
-  orphanPerms: ChatPermissionEvent[];
+  live: boolean;
+  headline?: string;
+  duration?: number | null;
+  workspaceId?: string;
+  entrySeq?: number;
+  permissions?: ChatPermissionEvent[];
+  orphanPerms?: ChatPermissionEvent[];
   onAnswerPermission?: (requestId: string, optionId: string | null) => void;
 }) {
-  const [open, setOpen] = useState(true);
-  const live =
-    entry.status === "queued" ||
-    entry.status === "streaming" ||
-    entry.status === "awaitingPermission";
-  const headline =
-    entry.summary.headline ||
-    (live
-      ? `Working — ${work.length} step${work.length === 1 ? "" : "s"}`
-      : `Worked ${work.length} step${work.length === 1 ? "" : "s"}`);
+  const [open, setOpen] = useState(live);
+  const steps = stepsLabel(work.length);
+  const headline = summary || (live ? `Working — ${steps}` : `Worked ${steps}`);
 
-  // Header meta: commands run, aggregate diff, duration.
-  const commands =
-    entry.summary.commandsRun ||
-    work.filter((b) => b.type === "tool" && describeTool(b).kind === "execute")
-      .length;
-  const { add, del } = useMemo(() => {
-    let add = 0;
-    let del = 0;
-    for (const b of work) {
-      if (b.type === "tool" && b.diff) {
-        const s = diffStats(b.diff);
-        add += s.add;
-        del += s.del;
-      }
-    }
-    return { add, del };
-  }, [work]);
-  const duration = entry.endedAt ? entry.endedAt - entry.startedAt : null;
+  // Header meta: commands run and aggregate diff for this run (from the light
+  // summaries when that's all we have); the turn duration sits on the last
+  // section. Memoized on `work` so a collapsed section is a header and
+  // nothing more on re-render.
+  const { commands, add, del } = useMemo(() => workMeta(work), [work]);
 
   return (
     <SectionCard
+      data-work-section=""
+      data-open={open}
       onHeaderClick={() => setOpen((v) => !v)}
       header={
         <>
@@ -591,6 +611,8 @@ function WorkSection({
               <ToolStep
                 key={b.blockId}
                 block={b}
+                workspaceId={workspaceId}
+                entrySeq={entrySeq}
                 permission={permissions.find((p) => p.toolCallId === b.callId)}
                 onAnswerPermission={onAnswerPermission}
               />
@@ -618,6 +640,7 @@ function StepRowShell({
   aux,
   open,
   onToggle,
+  step,
   children,
 }: {
   leading: React.ReactNode;
@@ -627,10 +650,12 @@ function StepRowShell({
   aux?: React.ReactNode;
   open: boolean;
   onToggle: () => void;
+  /** Bench/test hook: which kind of step row this is. */
+  step?: "tool" | "thought";
   children?: React.ReactNode;
 }) {
   return (
-    <div>
+    <div data-step={step}>
       <button
         onClick={onToggle}
         className="group flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground hover:bg-accent/50 hover:text-foreground"
@@ -656,7 +681,10 @@ function StepRowShell({
         </span>
       </button>
       {open && children && (
-        <div className="mb-1.5 ml-[26px] mr-2 mt-0.5 border-l-2 border-border pl-3">
+        <div
+          data-step-detail=""
+          className="mb-1.5 ml-[26px] mr-2 mt-0.5 border-l-2 border-border pl-3"
+        >
           {children}
         </div>
       )}
@@ -690,6 +718,7 @@ const ThoughtStep = memo(function ThoughtStep({
       obj={preview}
       open={open}
       onToggle={() => setOpen((v) => !v)}
+      step="thought"
     >
       <div className="markdown-content text-xs text-muted-foreground">
         <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
@@ -698,19 +727,28 @@ const ThoughtStep = memo(function ThoughtStep({
   );
 });
 
-/** A tool step: kind-specific verb/object/outcome, expands to its payload. */
+/** A tool step: kind-specific verb/object/outcome, expands to its payload.
+ *  A subagent step auto-expands while its child runs (the live peek is the
+ *  point); the user's own toggle wins once they touch it. */
 const ToolStep = memo(function ToolStep({
   block,
+  workspaceId,
+  entrySeq,
   permission,
   onAnswerPermission,
 }: {
   block: ToolBlock;
+  workspaceId?: string;
+  entrySeq?: number;
   permission?: ChatPermissionEvent;
   onAnswerPermission?: (requestId: string, optionId: string | null) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const { Icon, verb, obj, kind } = describeTool(block);
   const running = block.status === "pending" || block.status === "running";
+  const sub = block.subagent;
+  const subRunning = sub?.status === "running";
+  const open = userOpen ?? subRunning === true;
 
   return (
     <>
@@ -737,6 +775,17 @@ const ToolStep = memo(function ToolStep({
             {permission && (
               <span className="font-medium text-warning">needs permission</span>
             )}
+            {sub?.status === "cancelled" && (
+              <span className="font-medium">stopped</span>
+            )}
+            {sub && (
+              <span className="flex items-center gap-1.5 tabular-nums">
+                {subRunning && (
+                  <Loader2 className="size-3 animate-spin text-primary" />
+                )}
+                {stepsLabel(subagentStepCount(block))}
+              </span>
+            )}
             <ToolOutcomeView outcome={toolOutcome(block, kind)} />
             {block.startedAt != null &&
               block.endedAt != null &&
@@ -748,9 +797,24 @@ const ToolStep = memo(function ToolStep({
           </>
         }
         open={open}
-        onToggle={() => setOpen((v) => !v)}
+        onToggle={() => setUserOpen(!open)}
+        step="tool"
       >
-        <ToolStepDetail block={block} kind={kind} obj={obj} />
+        {sub ? (
+          <SubagentDetail
+            sub={sub}
+            workspaceId={workspaceId}
+            entrySeq={entrySeq}
+          />
+        ) : (
+          <ToolStepDetail
+            block={block}
+            kind={kind}
+            obj={obj}
+            workspaceId={workspaceId}
+            entrySeq={entrySeq}
+          />
+        )}
       </StepRowShell>
       {permission && (
         <PermissionCard permission={permission} onAnswer={onAnswerPermission} />
@@ -759,8 +823,174 @@ const ToolStep = memo(function ToolStep({
   );
 });
 
-/** Kind-specific expanded payload. */
+/** The live peek into a subagent: its transcript rendered with the parent's
+ *  own machinery (work runs as `WorkSection`s, prose as `ProseBlock`s, the
+ *  child's user messages as compact bubbles), plus a steering composer while
+ *  it runs. Already indented by `StepRowShell`'s left rule. */
+function SubagentDetail({
+  sub,
+  workspaceId,
+  entrySeq,
+}: {
+  sub: SubagentView;
+  workspaceId?: string;
+  /** The parent entry — nested step details are looked up through it. */
+  entrySeq?: number;
+}) {
+  const segments = useMemo(() => segmentBlocks(sub.blocks), [sub.blocks]);
+  const lastWork = segments.reduce<TurnSegment | null>(
+    (acc, s) => (s.kind === "work" ? s : acc),
+    null,
+  );
+  const running = sub.status === "running";
+  return (
+    <div className="flex flex-col gap-2 py-1 text-xs">
+      {segments.map((seg) =>
+        seg.kind === "work" ? (
+          <WorkSection
+            key={seg.blocks[0].blockId}
+            work={seg.blocks}
+            live={running && seg === lastWork}
+            workspaceId={workspaceId}
+            entrySeq={entrySeq}
+          />
+        ) : seg.block.type === "user" ? (
+          <div key={seg.block.blockId} className="flex justify-end">
+            <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-tr-sm border border-border bg-secondary px-3 py-1.5">
+              {seg.block.text}
+            </div>
+          </div>
+        ) : (
+          <ProseBlock key={seg.block.blockId} block={seg.block} />
+        ),
+      )}
+      {running && workspaceId && (
+        <SteerComposer workspaceId={workspaceId} sessionId={sub.sessionId} />
+      )}
+    </div>
+  );
+}
+
+/** Single-line composer + Stop for a running subagent. Enter sends. */
+function SteerComposer({
+  workspaceId,
+  sessionId,
+}: {
+  workspaceId: string;
+  sessionId: string;
+}) {
+  const [text, setText] = useState("");
+  const fail = (what: string) => (e: unknown) =>
+    toast.error(what, { description: String(e) });
+  const send = () => {
+    const t = text.trim();
+    if (!t) return;
+    setText("");
+    chatSubagentSend(workspaceId, sessionId, t).catch(
+      fail("Could not steer the subagent"),
+    );
+  };
+  return (
+    <div className="flex items-center gap-1.5">
+      <Input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            send();
+          }
+        }}
+        placeholder="Steer the subagent…"
+        aria-label="Steer the subagent"
+        className="h-7 text-xs md:text-xs"
+      />
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-7 shrink-0 px-2.5 text-xs"
+        onClick={() =>
+          chatSubagentCancel(workspaceId, sessionId).catch(
+            fail("Could not stop the subagent"),
+          )
+        }
+      >
+        <Square className="size-3 fill-current" />
+        Stop
+      </Button>
+    </div>
+  );
+}
+
+/** Full blocks fetched for light steps, keyed `${entrySeq}:${blockId}` —
+ *  module-level so collapse/expand (and a remount after a workspace switch)
+ *  doesn't refetch. */
+const detailCache = new Map<string, ToolBlock>();
+
+/** Kind-specific expanded payload. A light block (snapshot) fetches its full
+ *  self on first expand; live blocks already carry everything. */
 function ToolStepDetail({
+  block,
+  kind,
+  obj,
+  workspaceId,
+  entrySeq,
+}: {
+  block: ToolBlock;
+  kind: ToolKind;
+  obj: string;
+  workspaceId?: string;
+  entrySeq?: number;
+}) {
+  const key = `${entrySeq}:${block.blockId}`;
+  const [fetched, setFetched] = useState<{
+    key: string;
+    block?: ToolBlock;
+    error?: string;
+  } | null>(null);
+  const cached = detailCache.get(key);
+  const needFetch =
+    block.light === true &&
+    !cached &&
+    workspaceId !== undefined &&
+    entrySeq !== undefined;
+  useEffect(() => {
+    if (!needFetch) return;
+    let on = true;
+    chatBlockDetail(workspaceId, entrySeq, block.blockId).then(
+      (full) => {
+        detailCache.set(key, full);
+        if (on) setFetched({ key, block: full });
+      },
+      (e: unknown) => {
+        if (on) setFetched({ key, error: String(e) });
+      },
+    );
+    return () => {
+      on = false;
+    };
+  }, [needFetch, workspaceId, entrySeq, block.blockId, key]);
+
+  const state = fetched?.key === key ? fetched : null;
+  const full = block.light ? (cached ?? state?.block) : block;
+  if (full) return <ToolPayload block={full} kind={kind} obj={obj} />;
+  if (state?.error) {
+    return (
+      <p className="py-1 text-[11px] text-muted-foreground">
+        Could not load this step: {state.error}
+      </p>
+    );
+  }
+  return (
+    <div className="flex items-center gap-1.5 py-1 text-[11px] text-muted-foreground">
+      <Loader2 className="size-3 animate-spin" />
+      Loading…
+    </div>
+  );
+}
+
+/** The payload itself, always given a full block. */
+function ToolPayload({
   block,
   kind,
   obj,

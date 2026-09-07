@@ -16,6 +16,7 @@ import type {
   ReviewInboxPayload,
   SessionPayload,
   TodosPayload,
+  UsagePayload,
   WorkspaceSetupPayload,
 } from "./types";
 
@@ -95,4 +96,8 @@ export function onWorkspaceNotify(cb: (p: NotifyPayload) => void) {
 /** The "My work" board changed (driven by api.mock's in-memory board). */
 export function onTasksChanged(cb: (s: BoardSnapshot) => void) {
   return on("tasks:changed", cb);
+}
+
+export function onUsageLimits(cb: (p: UsagePayload) => void) {
+  return on("usage:limits", cb);
 }

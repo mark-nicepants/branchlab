@@ -12,9 +12,11 @@ import {
   describeTool,
   diffStats,
   fmtDuration,
+  subagentStepCount,
   toolOutcome,
+  workMeta,
 } from "./toolDisplay";
-import type { ToolBlock } from "./types";
+import type { Block, ToolBlock } from "./types";
 
 function tool(over: Partial<ToolBlock> = {}): ToolBlock {
   return {
@@ -147,6 +149,27 @@ describe("describeTool — known kinds", () => {
     expect(icon("fetch")).toBe(Globe);
     expect(icon("task")).toBe(Bot);
     expect(icon("some-mcp-tool")).toBe(Wrench);
+  });
+});
+
+describe("subagentStepCount", () => {
+  it("counts thoughts and tool calls, not prose, user messages or todos", () => {
+    const blocks: Block[] = [
+      { type: "user", blockId: "u", text: "do it" },
+      { type: "reasoning", blockId: "r", text: "…" },
+      { type: "tool", ...tool({ blockId: "t1" }) },
+      { type: "tool", ...tool({ blockId: "todo", name: "todowrite" }) },
+      { type: "text", blockId: "m", text: "done" },
+    ];
+    const b = tool({
+      name: "task",
+      subagent: { sessionId: "s1", status: "running", blocks },
+    });
+    expect(subagentStepCount(b)).toBe(2);
+  });
+
+  it("is 0 without a child transcript", () => {
+    expect(subagentStepCount(tool({ name: "task" }))).toBe(0);
   });
 });
 
@@ -354,5 +377,46 @@ describe("fmtDuration", () => {
     expect(fmtDuration(95_000)).toBe("1m 35s");
     expect(fmtDuration(3_600_000)).toBe("60m 0s");
     expect(fmtDuration(86_400_000)).toBe("1440m 0s");
+  });
+});
+
+describe("light blocks — summary stands in for the stripped fields", () => {
+  const summary = {
+    outputLines: 7,
+    outputBytes: 120,
+    diff: { path: "a.rs", add: 3, del: 1 },
+  };
+
+  it("toolOutcome reads the diff and result counts from summary", () => {
+    const light = tool({ name: "edit", diff: null, output: null, light: true, summary });
+    expect(toolOutcome(light, "edit")).toEqual({ type: "diff", add: 3, del: 1 });
+    const search = tool({ name: "grep", output: null, light: true, summary });
+    expect(toolOutcome(search, "search")).toEqual({ type: "results", count: 7 });
+  });
+
+  it("toolOutcome still derives from the full fields when there is no summary", () => {
+    const full = tool({
+      name: "edit",
+      diff: { path: "a.rs", oldText: "x", newText: "y\nz" },
+    });
+    expect(toolOutcome(full, "edit")).toEqual({ type: "diff", add: 2, del: 1 });
+  });
+
+  it("workMeta sums commands and +/− across light and full steps alike", () => {
+    const work: Block[] = [
+      { type: "reasoning", blockId: "r", text: "…" },
+      { type: "tool", ...tool({ blockId: "e1", name: "edit", diff: null, light: true, summary }) },
+      {
+        type: "tool",
+        ...tool({
+          blockId: "e2",
+          name: "write",
+          diff: { path: "b.rs", oldText: null, newText: "1\n2" },
+        }),
+      },
+      { type: "tool", ...tool({ blockId: "c1", name: "bash", input: { command: "ls" } }) },
+      { type: "tool", ...tool({ blockId: "c2", name: "bash", light: true, summary: { ...summary, diff: null } }) },
+    ];
+    expect(workMeta(work)).toEqual({ commands: 2, add: 5, del: 1 });
   });
 });

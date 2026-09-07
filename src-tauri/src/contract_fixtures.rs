@@ -120,6 +120,16 @@ fn blocks() -> Vec<Block> {
             raw_output: Some(serde_json::json!({ "exitCode": 0 })),
             started_at: Some(T),
             ended_at: Some(T + 1200),
+            subagent: Some(SubagentView {
+                session_id: "ses_child".into(),
+                status: SubagentStatus::Running,
+                blocks: vec![
+                    Block::User { block_id: "b3-u1".into(), text: "List the files in this directory.".into() },
+                    Block::Text { block_id: "b3-t1".into(), text: "Listing…".into() },
+                ],
+            }),
+            summary: None,
+            light: false,
         })),
         Block::File {
             block_id: "b4".into(),

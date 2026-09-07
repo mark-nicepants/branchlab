@@ -25,6 +25,7 @@ import { onWorkspaceNotify } from "./lib/events";
 import { offerMarkTaskDone } from "./lib/taskDone";
 import { useDesktopBehaviors } from "./hooks/useDesktopBehaviors";
 import { GitHubProvider } from "./hooks/useGitHub";
+import { UsageProvider } from "./hooks/useUsage";
 import { useProjects } from "./hooks/useProjects";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { WorkspaceDataProvider } from "./hooks/useWorkspaceData";
@@ -404,6 +405,7 @@ function App() {
 
   return (
     <GitHubProvider>
+    <UsageProvider>
       <WorkspaceDataProvider
         activeWorkspaceId={view === "session" ? selectedId : null}
       >
@@ -576,6 +578,7 @@ function App() {
           </Suspense>
         </div>
       </WorkspaceDataProvider>
+    </UsageProvider>
     </GitHubProvider>
   );
 }

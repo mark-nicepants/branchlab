@@ -18,6 +18,7 @@ mod setup;
 mod supervisor;
 mod tasks;
 mod telemetry;
+mod usage;
 mod util;
 mod watcher;
 
@@ -113,6 +114,12 @@ pub fn run() {
             app.manage(chat.clone());
             app.manage(chat::events::ChatSinks::default());
 
+            // Provider usage limits (Claude / Copilot / Kimi): polled every
+            // 5 min + shortly after a turn ends, pushed as `usage:limits`.
+            let usage = usage::UsageManager::new(app.handle().clone());
+            usage.spawn(&chat);
+            app.manage(usage);
+
             let supervisor = Supervisor::new(app.handle().clone(), chat, github);
             supervisor.spawn();
             app.manage(supervisor);
@@ -154,6 +161,8 @@ pub fn run() {
             telemetry::telemetry_pageview,
             telemetry::telemetry_get_enabled,
             telemetry::telemetry_set_enabled,
+            usage::usage_snapshot,
+            usage::usage_refresh,
             commands::add_project,
             commands::list_projects,
             commands::remove_project,
@@ -223,12 +232,15 @@ pub fn run() {
             chat::commands::chat_todos,
             chat::commands::chat_history,
             chat::commands::chat_archive,
+            chat::commands::chat_block_detail,
             chat::commands::chat_send,
             chat::commands::chat_generate_title,
             chat::commands::chat_abort,
             chat::commands::chat_set_config,
             chat::commands::chat_answer_permission,
             chat::commands::chat_new_session,
+            chat::commands::chat_subagent_send,
+            chat::commands::chat_subagent_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

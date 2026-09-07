@@ -232,7 +232,23 @@ export const chatSnapshot: ChatSnapshot = {
             "exitCode": 0
           },
           "startedAt": 1700000000000,
-          "endedAt": 1700000001200
+          "endedAt": 1700000001200,
+          "subagent": {
+            "sessionId": "ses_child",
+            "status": "running",
+            "blocks": [
+              {
+                "type": "user",
+                "blockId": "b3-u1",
+                "text": "List the files in this directory."
+              },
+              {
+                "type": "text",
+                "blockId": "b3-t1",
+                "text": "Listing…"
+              }
+            ]
+          }
         },
         {
           "type": "file",
@@ -371,7 +387,23 @@ export const entries: Entry[] = [
           "exitCode": 0
         },
         "startedAt": 1700000000000,
-        "endedAt": 1700000001200
+        "endedAt": 1700000001200,
+        "subagent": {
+          "sessionId": "ses_child",
+          "status": "running",
+          "blocks": [
+            {
+              "type": "user",
+              "blockId": "b3-u1",
+              "text": "List the files in this directory."
+            },
+            {
+              "type": "text",
+              "blockId": "b3-t1",
+              "text": "Listing…"
+            }
+          ]
+        }
       },
       {
         "type": "file",
@@ -459,7 +491,23 @@ export const blocks: Block[] = [
       "exitCode": 0
     },
     "startedAt": 1700000000000,
-    "endedAt": 1700000001200
+    "endedAt": 1700000001200,
+    "subagent": {
+      "sessionId": "ses_child",
+      "status": "running",
+      "blocks": [
+        {
+          "type": "user",
+          "blockId": "b3-u1",
+          "text": "List the files in this directory."
+        },
+        {
+          "type": "text",
+          "blockId": "b3-t1",
+          "text": "Listing…"
+        }
+      ]
+    }
   },
   {
     "type": "file",
@@ -648,7 +696,23 @@ export const chatEntryEvent: ChatEntryEvent = {
           "exitCode": 0
         },
         "startedAt": 1700000000000,
-        "endedAt": 1700000001200
+        "endedAt": 1700000001200,
+        "subagent": {
+          "sessionId": "ses_child",
+          "status": "running",
+          "blocks": [
+            {
+              "type": "user",
+              "blockId": "b3-u1",
+              "text": "List the files in this directory."
+            },
+            {
+              "type": "text",
+              "blockId": "b3-t1",
+              "text": "Listing…"
+            }
+          ]
+        }
       },
       {
         "type": "file",
@@ -708,7 +772,23 @@ export const chatBlockEvent: ChatBlockEvent = {
       "exitCode": 0
     },
     "startedAt": 1700000000000,
-    "endedAt": 1700000001200
+    "endedAt": 1700000001200,
+    "subagent": {
+      "sessionId": "ses_child",
+      "status": "running",
+      "blocks": [
+        {
+          "type": "user",
+          "blockId": "b3-u1",
+          "text": "List the files in this directory."
+        },
+        {
+          "type": "text",
+          "blockId": "b3-t1",
+          "text": "Listing…"
+        }
+      ]
+    }
   }
 };
 

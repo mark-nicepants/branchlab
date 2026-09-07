@@ -3,7 +3,14 @@
 // It never touches disk/git; it just returns realistic data so the UI renders.
 
 import { mockEmit } from "./events.mock";
-import { STRESS, stressEntries, stressStream } from "./stress.mock";
+import {
+  STRESS,
+  findBlock,
+  fixtureEntries,
+  lightenEntries,
+  stressEntries,
+  stressStream,
+} from "./stress.mock";
 import type {
   Account,
   ActivityEntry,
@@ -38,10 +45,14 @@ import type {
   ReviewInboxItem,
   ServerInfo,
   SessionPayload,
+  SubagentView,
   SidebarWorkspace,
   SuggestedPlan,
   Todo,
+  ToolBlock,
   Workspace,
+  UsagePayload,
+  UsageProvider,
 } from "./types";
 
 /** A mock Workspace with the boring required fields defaulted — literals only
@@ -900,22 +911,43 @@ export function chatOpen(
   return mockSnapshot(workspaceId);
 }
 
+/** Bench data (`?fixture=` / `?stress=`) with full blocks — what the backend
+ *  holds; the snapshot ships a lightened copy unless `&full=1`, and
+ *  `chatBlockDetail` serves from here. */
+function benchEntries(): Promise<Entry[]> {
+  if (STRESS.fixture) return fixtureEntries(STRESS.fixture);
+  return Promise.resolve(
+    STRESS.entries ? stressEntries(STRESS.entries, STRESS.blocks) : [],
+  );
+}
+
 /** The canned transcript snapshot (shared by `chatOpen` and `chatArchive`). */
-function mockSnapshot(workspaceId: string): Promise<ChatSnapshot> {
+async function mockSnapshot(workspaceId: string): Promise<ChatSnapshot> {
   const provisioning = workspaceId === "p1-ws3";
-  return Promise.resolve({
+  const full = await benchEntries();
+  return {
     entries: provisioning
       ? [SETUP_ENTRY]
-      : STRESS.entries
-        ? stressEntries(STRESS.entries)
-        : [],
+      : STRESS.full
+        ? full
+        : lightenEntries(full),
     hasMore: false,
     config: MOCK_CONFIG,
     commands: [
       { name: "caveman", description: "Ultra-compressed communication" },
       { name: "compress", description: "Compress memory files" },
     ],
-  });
+  };
+}
+
+export async function chatBlockDetail(
+  _workspaceId: string,
+  entrySeq: number,
+  blockId: string,
+): Promise<ToolBlock> {
+  const b = findBlock(await benchEntries(), entrySeq, blockId);
+  if (!b) throw new Error(`no block ${blockId} in entry ${entrySeq}`);
+  return b;
 }
 
 export function chatClose(workspaceId: string): Promise<void> {
@@ -1103,6 +1135,15 @@ export function chatSend(args: {
       },
     }),
   );
+  // A mid-turn message: the work section closes here and later steps open a
+  // new one below it (transcript order — see lib/turnSegments).
+  t(1700, () =>
+    block({
+      type: "text",
+      blockId: "m0",
+      text: "The fix is in. Before pushing, I'll double-check the TOML crate's newline handling so the normalization matches upstream.",
+    }),
+  );
   t(1850, () =>
     block({
       type: "tool",
@@ -1116,24 +1157,82 @@ export function chatSend(args: {
       diff: null,
     }),
   );
-  t(2150, () =>
+  // Subagent: the child transcript streams inside the parent tool block, which
+  // is re-sent whole each time (the real backend does the same). Kept as
+  // module state so steer/stop can keep appending to it.
+  const subBlocks: Block[] = [];
+  const task = (status: SubagentView["status"], output: string | null) =>
     block({
       type: "tool",
       blockId: "t-task",
       callId: "c-task",
       name: "task",
       title: "Verify call sites",
-      status: "completed",
+      status: status === "running" ? "running" : "completed",
       input: {
         description: "Verify the fix doesn't break other config call sites",
       },
-      output:
-        "Checked all three call sites of `read_config`. The normalization is **additive** — no caller depends on a missing trailing newline. Safe.",
+      output,
       diff: null,
+      subagent: { sessionId: "sub-1", status, blocks: [...subBlocks] },
+    });
+  // Stop clears these timers, so no per-step "cancelled?" guard is needed.
+  const subStep = (ms: number, b: Block) =>
+    t(ms, () => {
+      subBlocks.push(b);
+      task("running", null);
+    });
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  subagent = { subBlocks, task, timers };
+  timers.push(
+    subStep(2150, {
+      type: "user",
+      blockId: "s-u0",
+      text: "Verify the fix doesn't break other config call sites: check every caller of `read_config` and report whether any depends on a missing trailing newline.",
+    }),
+    subStep(2500, {
+      type: "reasoning",
+      blockId: "s-r1",
+      text: "Three call sites from the grep. I'll read each and check how `content` is consumed.",
+    }),
+    subStep(2850, {
+      type: "tool",
+      blockId: "s-t-read",
+      callId: "s-c-read",
+      name: "read",
+      title: "Read commands.rs",
+      status: "completed",
+      input: { filePath: "src-tauri/src/commands.rs", offset: 520, limit: 20 },
+      output: null,
+      diff: null,
+      locations: [{ path: "src-tauri/src/commands.rs", line: 527 }],
+    }),
+    subStep(3250, {
+      type: "tool",
+      blockId: "s-t-grep",
+      callId: "s-c-grep",
+      name: "grep",
+      title: "Search trim_end",
+      status: "completed",
+      input: { pattern: "content\\.(trim_end|ends_with)" },
+      output: "src-tauri/src/chat/manager.rs:219",
+      diff: null,
+    }),
+    subStep(3650, {
+      type: "text",
+      blockId: "s-m1",
+      text: "Checked all three call sites of `read_config`. The normalization is **additive** — no caller depends on a missing trailing newline. Safe.",
+    }),
+    t(4600, () => {
+      subagent = null;
+      task(
+        "completed",
+        "Checked all three call sites of `read_config`. The normalization is **additive** — no caller depends on a missing trailing newline. Safe.",
+      );
     }),
   );
   // Todo update — must NOT appear in the transcript (rendered by the strip).
-  t(2350, () =>
+  t(4700, () =>
     block({
       type: "tool",
       blockId: "t-todo",
@@ -1153,7 +1252,7 @@ export function chatSend(args: {
     }),
   );
   // Permission-gated push: block stays running until answered.
-  t(2600, () => {
+  t(4900, () => {
     block({
       type: "tool",
       blockId: "t-push",
@@ -1216,6 +1315,45 @@ export function chatSend(args: {
 
 /** Continuation for the showcase turn's permission gate. */
 let pendingPermission: { finish: (allowed: boolean) => void } | null = null;
+
+/** The showcase turn's running subagent; null once it finishes or is stopped.
+ *  Stop clears `timers` so the scripted steps never land. */
+let subagent: {
+  subBlocks: Block[];
+  task: (status: SubagentView["status"], output: string | null) => void;
+  timers: ReturnType<typeof setTimeout>[];
+} | null = null;
+
+export function chatSubagentSend(
+  _workspaceId: string,
+  _sessionId: string,
+  text: string,
+): Promise<void> {
+  const s = subagent;
+  if (!s) return Promise.resolve();
+  const n = s.subBlocks.length;
+  s.subBlocks.push({ type: "user", blockId: `s-steer-${n}`, text });
+  s.task("running", null);
+  setTimeout(() => {
+    if (subagent !== s) return;
+    s.subBlocks.push({
+      type: "text",
+      blockId: `s-reply-${n}`,
+      text: `Noted — ${text.trim().replace(/\.$/, "")}. Adjusting the check.`,
+    });
+    s.task("running", null);
+  }, 500);
+  return Promise.resolve();
+}
+
+export function chatSubagentCancel(): Promise<void> {
+  const s = subagent;
+  if (!s) return Promise.resolve();
+  s.timers.forEach(clearTimeout);
+  subagent = null;
+  s.task("cancelled", null);
+  return Promise.resolve();
+}
 
 export function chatGenerateTitle(
   _workspaceId: string,
@@ -1896,3 +2034,59 @@ export function taskAttachmentPath(): Promise<string> {
   return Promise.resolve("/mock/path");
 }
 
+
+// ── Provider usage limits ──
+// `?usage=none` on the harness URL → no attached providers (hides both the
+// Settings tab and the composer pill).
+
+const MIN = 60_000;
+let mockUsage: UsageProvider[] = new URLSearchParams(location.search).get("usage") === "none"
+  ? []
+  : [
+      {
+        id: "anthropic",
+        name: "Claude",
+        plan: "Max 5x",
+        fetchedAt: Date.now() - 3 * MIN,
+        error: null,
+        windows: [
+          { id: "five_hour", label: "5-hour", usedPct: 43, resetsAt: Date.now() + 134 * MIN, detail: null },
+          { id: "seven_day", label: "Weekly", usedPct: 12, resetsAt: Date.now() + 4 * 24 * 60 * MIN, detail: null },
+          { id: "extra", label: "Extra usage", usedPct: 16, resetsAt: null, detail: "€3.20 of €20.00" },
+        ],
+      },
+      {
+        id: "kimi-for-coding",
+        name: "Kimi",
+        plan: "Moderato",
+        fetchedAt: Date.now() - 47 * MIN,
+        // Stale snapshot: the card must show the error AND the last numbers.
+        error: "HTTP 429 from usage endpoint",
+        windows: [
+          { id: "quota", label: "Quota", usedPct: 61, resetsAt: Date.now() + 9 * 60 * MIN, detail: null },
+          { id: "five_min", label: "5-minute", usedPct: 8, resetsAt: Date.now() + 3 * MIN, detail: null },
+        ],
+      },
+    ];
+
+export function usageSnapshot(): Promise<UsagePayload> {
+  return Promise.resolve({ providers: mockUsage });
+}
+
+export function usageRefresh(): Promise<UsagePayload> {
+  return new Promise((resolve) =>
+    setTimeout(() => {
+      mockUsage = mockUsage.map((p) => ({
+        ...p,
+        fetchedAt: Date.now(),
+        error: null,
+        windows: p.windows.map((w) => ({
+          ...w,
+          usedPct: Math.min(100, w.usedPct + 1 + Math.floor(Math.random() * 3)),
+        })),
+      }));
+      mockEmit("usage:limits", { providers: mockUsage });
+      resolve({ providers: mockUsage });
+    }, 800),
+  );
+}

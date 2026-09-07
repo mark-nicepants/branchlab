@@ -444,12 +444,37 @@ export interface ToolBlock {
   /** Local receipt timestamps — drive the per-step duration. */
   startedAt?: number | null;
   endedAt?: number | null;
+  /** Live child transcript for `task` tools (subagent sessions). Arrives via
+   *  the normal full-block upsert, so the whole child re-sends each time. */
+  subagent?: SubagentView;
+  /** Set on a "light" block: `output`, `rawOutput` and `diff` are stripped
+   *  (snapshots and the finished-turn re-emit ship light; live `chat:block`
+   *  deltas are full). `chatBlockDetail` fetches the full block on expand. */
+  light?: boolean;
+  /** What the collapsed row needs when the heavy fields are stripped. */
+  summary?: ToolSummary;
+}
+
+export interface ToolSummary {
+  outputLines: number;
+  outputBytes: number;
+  diff: { path: string; add: number; del: number } | null;
+}
+
+/** A subagent session nested under its parent `task` tool call. */
+export interface SubagentView {
+  sessionId: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  blocks: Block[];
 }
 
 /** One rendered unit inside an assistant turn; discriminated by `type`. */
 export type Block =
   | { type: "text"; blockId: string; text: string }
   | { type: "reasoning"; blockId: string; text: string }
+  /** Only inside `SubagentView.blocks`: the child's user messages (the task
+   *  prompt and any steers). */
+  | { type: "user"; blockId: string; text: string }
   | ({ type: "tool" } & ToolBlock)
   | {
       type: "file";
@@ -777,6 +802,39 @@ export interface NotifyPayload {
   taskTitle?: string | null;
 }
 
+// ── Provider usage limits (Claude subscription / GitHub Copilot / Kimi) ──
+//    Pushed as `usage:limits`; also returned by `usage_snapshot` /
+//    `usage_refresh`. Only attached providers are included. camelCase.
+
+export interface UsageWindow {
+  id: string;
+  /** "5-hour", "Weekly", "Weekly (Opus)", "Premium requests", "Extra usage", "Quota". */
+  label: string;
+  /** 0..100 */
+  usedPct: number;
+  /** ms epoch; null when the window has no reset (e.g. a spend cap). */
+  resetsAt: number | null;
+  /** Free-form extra, e.g. "€3.20 of €20.00". */
+  detail: string | null;
+}
+
+export interface UsageProvider {
+  /** opencode provider id: "anthropic" | "github-copilot" | "kimi-for-coding". */
+  id: string;
+  /** "Claude" | "GitHub Copilot" | "Kimi". */
+  name: string;
+  plan: string | null;
+  windows: UsageWindow[];
+  /** ms epoch of the last successful fetch; 0 = never. */
+  fetchedAt: number;
+  /** Set when the last fetch failed — `windows` is then a stale snapshot. */
+  error: string | null;
+}
+
+export interface UsagePayload {
+  providers: UsageProvider[];
+}
+
 // ── Event name → payload map ──
 
 /** Every backend→frontend Tauri event and its payload type. `events.ts` and
@@ -793,4 +851,5 @@ export interface EventPayloads {
   "github:review_inbox": ReviewInboxPayload;
   "github:login": GitHubLoginEvent;
   "tasks:changed": BoardSnapshot;
+  "usage:limits": UsagePayload;
 }

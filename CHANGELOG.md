@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Provider usage limits: when a Claude subscription (via Claude Code's login),
+  GitHub Copilot or Kimi for Coding is attached, Settings gains a "Usage" tab
+  with each provider's rate-limit windows (used %, reset time, extra-usage
+  credits), refreshed every few minutes and after each turn, and the composer
+  shows a compact "5h 43% · wk 12%" pill for the active model's provider.
+- See inside a subagent while it works: a "Subagent" step expands live into
+  the child session's own thoughts, tool calls and messages, and you can steer
+  it mid-run (type a message into the step) or stop it. The nested transcript
+  is kept with the conversation.
+
+### Changed
+
+- Finished "Worked N steps" sections start collapsed when you open a
+  conversation (a running turn's live section still opens); expand one to see
+  its steps, and expand a step to load its detail.
+
+### Fixed
+
+- Opening a workspace with huge tool outputs no longer hangs: opencode attaches
+  whole-project diagnostics (up to ~18 MB per edit) to every edit tool call and
+  BranchLab stored them verbatim, so one long turn could weigh 500+ MB. New
+  turns are bounded at the engine boundary, and existing databases are repaired
+  in the background on first launch (one real database went from 1.1 GB to
+  5 MB). Opening a conversation now ships a light snapshot and loads a step's
+  output or diff only when you expand it.
+- Long agent turns now read in order: when the agent writes a message
+  mid-turn, the "Worked N steps" box closes there and later steps open a new
+  box below the message, instead of being appended above it.
+
 ## [0.5.0] - 2026-09-07
 
 ### Added

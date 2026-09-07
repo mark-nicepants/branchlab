@@ -139,6 +139,221 @@ pub struct ToolBlock {
     pub started_at: Option<i64>,
     #[serde(default)]
     pub ended_at: Option<i64>,
+    /// Live peek into the child session a `task` (subagent) tool spawned: its
+    /// transcript rides INSIDE the parent tool block, so it persists with the
+    /// entry and re-emits over the ordinary `chat:block` path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentView>,
+    /// Size facts about the heavy fields, filled in by [`ToolBlock::lighten`]
+    /// so a light block can still render its "+12 −3" / "40 lines" hints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ToolSummary>,
+    /// True when `output`/`raw_output`/`diff` were stripped for the snapshot;
+    /// the frontend fetches them via `chat_block_detail` on expand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light: bool,
+}
+
+/// What a lightened tool block remembers about the payload it dropped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSummary {
+    /// Non-blank lines of `output`.
+    pub output_lines: u32,
+    pub output_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffSummary>,
+}
+
+/// Line counts of a dropped `DiffBlock`, matching the frontend's `diffStats`
+/// (`t.split("\n").length`, 0 for empty text).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSummary {
+    pub path: String,
+    pub add: u32,
+    pub del: u32,
+}
+
+/// `raw_output` above this is replaced by a `{truncated, bytes}` stub.
+const RAW_OUTPUT_MAX: usize = 64 * 1024;
+/// `output` above this keeps its head plus a truncation marker.
+const OUTPUT_MAX: usize = 256 * 1024;
+/// `input` above this is replaced by a `{truncated, bytes}` stub.
+const INPUT_MAX: usize = 16 * 1024;
+
+impl ToolBlock {
+    /// Cap the payloads an engine can attach to a tool call. opencode attaches
+    /// whole-project LSP diagnostics to every edit's `raw_output` (~18 MB each
+    /// on a real repo), which BranchLab never renders — one turn reached 544 MB
+    /// on disk and was rewritten every streaming flush. Applied when the block
+    /// is built (`engine/assembler.rs`) and by the store's one-off repair of
+    /// existing rows. Returns whether anything changed.
+    pub fn bound_payloads(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(raw) = self.raw_output.as_mut() {
+            changed |= strip_diagnostics(raw);
+            changed |= shrink_json(raw, RAW_OUTPUT_MAX);
+        }
+        if let Some(out) = self.output.as_mut() {
+            if out.len() > OUTPUT_MAX {
+                let cut = floor_char_boundary(out, OUTPUT_MAX);
+                let more = out.len() - cut;
+                out.truncate(cut);
+                out.push_str(&format!("\n… [truncated {more} more bytes]"));
+                changed = true;
+            }
+        }
+        changed |= shrink_json(&mut self.input, INPUT_MAX);
+        if let Some(sub) = self.subagent.as_mut() {
+            for b in &mut sub.blocks {
+                if let Block::Tool(t) = b {
+                    changed |= t.bound_payloads();
+                }
+            }
+        }
+        changed
+    }
+
+    /// Strip the heavy fields for the snapshot path (`chat_open`, history
+    /// pages, the turn-end re-emit), leaving a `summary` of what was dropped.
+    /// The full block stays in SQLite / the live turn for `chat_block_detail`.
+    /// Nested subagent tool blocks lighten too; their text/user/reasoning
+    /// blocks are small and stay.
+    pub fn lighten(&mut self) {
+        if self.light {
+            return;
+        }
+        let output = self.output.as_deref().unwrap_or("");
+        self.summary = Some(ToolSummary {
+            output_lines: output.lines().filter(|l| !l.trim().is_empty()).count() as u32,
+            output_bytes: output.len() as u64,
+            diff: self.diff.as_ref().map(|d| DiffSummary {
+                path: d.path.clone(),
+                add: diff_lines(&d.new_text),
+                del: diff_lines(d.old_text.as_deref().unwrap_or("")),
+            }),
+        });
+        self.output = None;
+        self.raw_output = None;
+        self.diff = None;
+        self.light = true;
+        if let Some(sub) = self.subagent.as_mut() {
+            lighten_blocks(&mut sub.blocks);
+        }
+    }
+}
+
+/// Apply [`ToolBlock::bound_payloads`] to every tool block in a turn; true if
+/// any changed.
+pub fn bound_blocks(blocks: &mut [Block]) -> bool {
+    let mut changed = false;
+    for b in blocks {
+        if let Block::Tool(t) = b {
+            changed |= t.bound_payloads();
+        }
+    }
+    changed
+}
+
+/// The tool block with `block_id`, searching nested subagent transcripts too.
+pub fn find_tool<'a>(blocks: &'a [Block], block_id: &str) -> Option<&'a ToolBlock> {
+    blocks.iter().find_map(|b| match b {
+        Block::Tool(t) if t.block_id == block_id => Some(&**t),
+        Block::Tool(t) => t.subagent.as_ref().and_then(|s| find_tool(&s.blocks, block_id)),
+        _ => None,
+    })
+}
+
+/// Lighten every tool block in a turn (see [`ToolBlock::lighten`]).
+pub fn lighten_blocks(blocks: &mut [Block]) {
+    for b in blocks {
+        if let Block::Tool(t) = b {
+            t.lighten();
+        }
+    }
+}
+
+/// Lighten every assistant entry in a snapshot page.
+pub fn lighten_entries(entries: &mut [Entry]) {
+    for e in entries {
+        if let Entry::Assistant(a) = e {
+            lighten_blocks(&mut a.blocks);
+        }
+    }
+}
+
+/// `diffStats` semantics from `src/lib/toolDisplay.ts`: JS `split("\n").length`,
+/// i.e. newline count + 1, and 0 for the empty string.
+fn diff_lines(t: &str) -> u32 {
+    if t.is_empty() {
+        0
+    } else {
+        t.bytes().filter(|&b| b == b'\n').count() as u32 + 1
+    }
+}
+
+/// Drop `metadata.diagnostics` from a tool's raw output — opencode's
+/// whole-project LSP dump, never rendered. Also applied engine-side on
+/// arrival (`engine/assembler.rs`) so the live turn never holds it in RAM.
+pub fn strip_diagnostics(raw: &mut serde_json::Value) -> bool {
+    raw.get_mut("metadata").and_then(|m| m.as_object_mut()).is_some_and(|m| m.remove("diagnostics").is_some())
+}
+
+/// Serialized size of a JSON value.
+fn json_len(v: &serde_json::Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+}
+
+/// Replace a JSON value that serializes above `max` with `{truncated: true,
+/// bytes: n}`. For an object only the big fields (> 1 KB) are stubbed, so the
+/// small ones the UI labels steps with (`filePath`, `command`, `exitCode`)
+/// survive a 20 KB `write` or a fat `raw_output`. Returns whether it changed.
+fn shrink_json(v: &mut serde_json::Value, max: usize) -> bool {
+    let stub = |n: usize| serde_json::json!({ "truncated": true, "bytes": n });
+    if json_len(v) <= max {
+        return false;
+    }
+    match v.as_object_mut() {
+        Some(obj) => {
+            for field in obj.values_mut() {
+                let n = json_len(field);
+                if n > 1024 {
+                    *field = stub(n);
+                }
+            }
+        }
+        None => *v = stub(json_len(v)),
+    }
+    true
+}
+
+/// Largest char boundary `<= i` (std's `floor_char_boundary` is unstable).
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Lifecycle of a subagent (child session) as seen from its parent tool call.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// The nested transcript of a subagent, rendered under its parent tool block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentView {
+    /// The child's engine (ACP) session id — the steer/cancel target.
+    pub session_id: String,
+    pub status: SubagentStatus,
+    pub blocks: Vec<Block>,
 }
 
 /// One rendered unit inside an assistant turn. `type` discriminates on the wire.
@@ -164,6 +379,12 @@ pub enum Block {
     // large_enum_variant). Box<T> serializes transparently, so the wire/JSON
     // shape the frontend sees is unchanged.
     Tool(Box<ToolBlock>),
+    /// A user message — only inside `SubagentView::blocks` (the task prompt
+    /// replayed from the child's history, and steers sent to it).
+    User {
+        block_id: String,
+        text: String,
+    },
     File {
         #[serde(alias = "block_id")]
         block_id: String,
@@ -448,6 +669,9 @@ mod tests {
             raw_output: None,
             started_at: None,
             ended_at: None,
+            subagent: None,
+            summary: None,
+            light: false,
         }))
     }
 
@@ -572,5 +796,120 @@ mod tests {
         assert_eq!(v["status"], "completed");
         let back: Block = serde_json::from_value(v).unwrap();
         assert_eq!(back, b);
+    }
+
+    fn tool_with_payloads(output: Option<String>, raw: Option<serde_json::Value>) -> ToolBlock {
+        let Block::Tool(mut t) = tool("edit", json!({ "filePath": "a.rs" }), None) else { unreachable!() };
+        t.output = output;
+        t.raw_output = raw;
+        *t
+    }
+
+    #[test]
+    fn bound_payloads_strips_diagnostics_and_summarizes_oversized_raw_output() {
+        // opencode's per-edit LSP dump: drop it, keep the rest of the metadata.
+        let mut t = tool_with_payloads(
+            None,
+            Some(json!({ "exitCode": 0, "metadata": { "diagnostics": { "a.rs": vec!["x"; 10] }, "kept": 1 } })),
+        );
+        assert!(t.bound_payloads());
+        assert_eq!(t.raw_output, Some(json!({ "exitCode": 0, "metadata": { "kept": 1 } })));
+        // Still huge after that → the big field becomes a size stub, the
+        // exit code stays.
+        let big = "x".repeat(RAW_OUTPUT_MAX);
+        let mut t = tool_with_payloads(None, Some(json!({ "exitCode": 1, "blob": big })));
+        assert!(t.bound_payloads());
+        let raw = t.raw_output.unwrap();
+        assert_eq!(raw["exitCode"], 1);
+        assert_eq!(raw["blob"]["truncated"], true);
+        assert!(raw["blob"]["bytes"].as_u64().unwrap() > RAW_OUTPUT_MAX as u64);
+        // A non-object payload is stubbed whole.
+        let mut t = tool_with_payloads(None, Some(json!("y".repeat(RAW_OUTPUT_MAX + 1))));
+        assert!(t.bound_payloads());
+        assert_eq!(t.raw_output.unwrap()["truncated"], true);
+    }
+
+    #[test]
+    fn bound_payloads_caps_output_and_input_and_recurses_into_subagents() {
+        let mut t = tool_with_payloads(Some("y".repeat(OUTPUT_MAX + 10)), None);
+        t.input = json!({ "filePath": "big.txt", "content": "z".repeat(INPUT_MAX) });
+        let mut child = tool_with_payloads(Some("c".repeat(OUTPUT_MAX + 1)), None);
+        child.block_id = "child".into();
+        t.subagent = Some(SubagentView {
+            session_id: "ses".into(),
+            status: SubagentStatus::Completed,
+            blocks: vec![Block::Tool(Box::new(child))],
+        });
+        assert!(t.bound_payloads());
+        let out = t.output.unwrap();
+        assert!(out.starts_with(&"y".repeat(OUTPUT_MAX)));
+        assert!(out.ends_with("… [truncated 10 more bytes]"));
+        assert_eq!(t.input["filePath"], "big.txt", "the step label survives a whole-file write");
+        assert_eq!(t.input["content"]["truncated"], true);
+        let Block::Tool(c) = &t.subagent.unwrap().blocks[0] else { unreachable!() };
+        assert!(c.output.as_deref().unwrap().contains("[truncated 1 more bytes]"));
+    }
+
+    #[test]
+    fn bound_payloads_leaves_small_blocks_untouched() {
+        let mut t = tool_with_payloads(Some("ok".into()), Some(json!({ "exitCode": 0, "metadata": { "n": 1 } })));
+        let before = t.clone();
+        assert!(!t.bound_payloads());
+        assert_eq!(t, before);
+    }
+
+    #[test]
+    fn lighten_summarizes_then_drops_heavy_fields_and_is_omitted_when_full() {
+        let full = tool("bash", json!({ "command": "ls" }), None);
+        let v = serde_json::to_value(&full).unwrap();
+        assert!(v.get("light").is_none() && v.get("summary").is_none(), "full blocks carry neither key");
+
+        let mut t = tool_with_payloads(Some("a\n\n  \nb\nc".into()), Some(json!({ "exitCode": 0 })));
+        t.diff = Some(DiffBlock { path: "a.rs".into(), old_text: Some("x\ny".into()), new_text: "1\n2\n3".into() });
+        t.lighten();
+        assert!(t.light);
+        assert!(t.output.is_none() && t.raw_output.is_none() && t.diff.is_none());
+        assert_eq!(t.input, json!({ "filePath": "a.rs" }), "input survives");
+        let v = serde_json::to_value(&t).unwrap();
+        // The exact wire shape the frontend reads.
+        assert_eq!(v["light"], true);
+        assert_eq!(
+            v["summary"],
+            json!({ "outputLines": 3, "outputBytes": 9, "diff": { "path": "a.rs", "add": 3, "del": 2 } })
+        );
+        // Idempotent: a second pass must not overwrite the summary with zeros.
+        t.lighten();
+        assert_eq!(t.summary.as_ref().unwrap().output_lines, 3);
+        // No output/diff → zeros, no diff key.
+        let mut bare = tool_with_payloads(None, None);
+        bare.lighten();
+        assert_eq!(serde_json::to_value(&bare).unwrap()["summary"], json!({ "outputLines": 0, "outputBytes": 0 }));
+    }
+
+    #[test]
+    fn diff_lines_match_frontend_diff_stats() {
+        assert_eq!(diff_lines(""), 0);
+        assert_eq!(diff_lines("a"), 1);
+        assert_eq!(diff_lines("a\n"), 2, "trailing newline counts like JS split");
+        assert_eq!(diff_lines("a\nb\nc"), 3);
+    }
+
+    #[test]
+    fn subagent_is_omitted_when_absent_and_nested_when_present() {
+        let plain = tool("bash", json!({}), None);
+        assert!(serde_json::to_value(&plain).unwrap().get("subagent").is_none(), "no key for non-subagent tools");
+        let Block::Tool(mut t) = plain else { unreachable!() };
+        t.subagent = Some(SubagentView {
+            session_id: "ses_child".into(),
+            status: SubagentStatus::Running,
+            blocks: vec![Block::User { block_id: "u1".into(), text: "list files".into() }],
+        });
+        let b = Block::Tool(t);
+        let v = serde_json::to_value(&b).unwrap();
+        assert_eq!(v["subagent"]["sessionId"], "ses_child");
+        assert_eq!(v["subagent"]["status"], "running");
+        assert_eq!(v["subagent"]["blocks"][0]["type"], "user");
+        assert_eq!(v["subagent"]["blocks"][0]["blockId"], "u1");
+        assert_eq!(serde_json::from_value::<Block>(v).unwrap(), b);
     }
 }

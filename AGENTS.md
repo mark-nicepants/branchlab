@@ -180,6 +180,20 @@ type-aware, so that costs us nothing.
   subscribe-then-seed gap; `useChat` still merges the snapshot *under* any
   delta that raced in. `workspace:todos` stays a plain event (consumed outside
   the chat view).
+- **Payload bounds + light snapshots:** `ToolBlock::bound_payloads` (chat/model.rs)
+  runs on every tool block the assembler derives — it drops
+  `rawOutput.metadata.diagnostics` (opencode ships whole-project LSP
+  diagnostics per edit, ~18 MB each) and caps `rawOutput`/`input`/`output`.
+  The store repairs oversized rows in a background job on launch
+  (`ChatManager::repair_store`) and keeps the WAL bounded. Snapshot pages
+  (`chat_open`/`chat_history`/`chat_archive`) and the turn-end `entry` re-emit
+  ship **light** tool blocks (`light: true`, `summary: {outputLines,
+  outputBytes, diff}`, heavy fields null); live `chat:block` deltas stay full.
+  The UI renders collapsed rows from `summary` and fetches the full block via
+  `chat_block_detail(workspaceId, entrySeq, blockId)` when a step is expanded.
+  Bench fixtures exported from a real `chat.db` live in the gitignored
+  `public/bench-fixtures/` and load with `?fixture=<name>` (add `&full=1` to
+  bypass lightening); `?stress=N&blocks=M` simulates N turns with M tool blocks.
 - **Engine session continuity:** `chat.db` records the ACP session id per
   conversation; on (re)spawn the engine sends `session/resume` for it unless the
   reason is "cleared" (fresh context) or the resume fails (fallback to
@@ -189,6 +203,24 @@ type-aware, so that costs us nothing.
   applies the clear rule. The `unstable_*`
   ACP features enabled in `Cargo.toml` (tool-call names, compaction updates)
   are client-side hooks only — opencode ≤1.18.29 doesn't send them yet.
+- **Provider usage limits** live in `usage.rs`: it reads the credentials the
+  user already has (Claude Code's keychain item, opencode's `auth.json`), calls
+  each provider's usage endpoint (Claude and Codex ones are undocumented),
+  polls every 5 min + after turn end with a 60 s floor and a 10 min 429
+  cooldown, and pushes `usage:limits`. It never refreshes OAuth tokens (refresh
+  tokens rotate — a second refresher logs the user out of Claude Code); on 401
+  it reports "Sign in again in Claude Code". Frontend: `useUsage` provider,
+  `UsageTab` in Settings, `UsagePill` in the composer (provider = prefix of the
+  active model id, see `lib/usage.ts`).
+- **Subagent peek/steer:** opencode's `task` tool runs a child session that ACP
+  filters out until the client `session/load`s it on the same connection. The
+  engine passes `--port` to `opencode acp`, and on a `Think` tool call asks
+  that process's `GET /session/<main>/children` for the newest child, loads it,
+  and routes its updates as `EngineEvent::ChildUpdate`. The manager folds them
+  into a per-child `TurnAssembler` and mirrors the blocks into the parent
+  `ToolBlock.subagent` (persisted with the entry, re-emitted like any block).
+  `chat_subagent_send`/`chat_subagent_cancel` prompt/cancel the child over the
+  same connection — never `session/close` a live child (it aborts the task).
 - **Workspace switching** keeps the last 3 `SessionView`s mounted inside React
   `<Activity>` (`App.tsx`, `MAX_MOUNTED_SESSIONS`), so returning is instant and
   keeps scroll/expanded state; hidden trees pause their effects, so `useChat`

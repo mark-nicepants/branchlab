@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use agent_client_protocol::schema::v1 as acp;
 
+use crate::chat::model::strip_diagnostics;
 use crate::chat::model::{Block, ConfigChoice, ConfigOption, DiffBlock, ToolBlock, ToolLocation, ToolStatus};
 use crate::util::now_ms;
 
@@ -36,6 +37,14 @@ pub struct BlockDelta {
     pub text_append: Option<String>,
 }
 
+/// Which chunk stream a text piece belongs to; each coalesces separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Text,
+    Thought,
+    User,
+}
+
 /// Builds one assistant turn's blocks from a stream of ACP session updates.
 #[derive(Default)]
 pub struct TurnAssembler {
@@ -43,9 +52,15 @@ pub struct TurnAssembler {
     /// messageId -> block index, per stream, for chunk coalescing.
     text_idx: HashMap<String, usize>,
     thought_idx: HashMap<String, usize>,
+    user_idx: HashMap<String, usize>,
     /// Fallback coalescing target when a chunk carries no messageId.
     last_text: Option<usize>,
     last_thought: Option<usize>,
+    last_user: Option<usize>,
+    /// A child (subagent) session's transcript. Only there do user chunks
+    /// become blocks — opencode replays the task prompt as `UserMessageChunk`
+    /// on `session/load`; the main session owns its user entries itself.
+    child: bool,
     /// toolCallId -> (block index, raw ACP tool call) for update merging.
     tool_idx: HashMap<String, usize>,
     tool_raw: HashMap<String, acp::ToolCall>,
@@ -60,17 +75,30 @@ impl TurnAssembler {
         Self::default()
     }
 
+    /// An assembler for a subagent's transcript (see `child`).
+    pub fn for_child() -> Self {
+        Self { child: true, ..Self::default() }
+    }
+
     /// Apply one ACP update. Returns a `BlockDelta` when it touched the block
     /// list; `None` for updates the manager handles itself (plan, config, mode,
     /// title, usage, commands).
     pub fn apply(&mut self, update: &acp::SessionUpdate) -> Option<BlockDelta> {
         match update {
-            acp::SessionUpdate::AgentMessageChunk(chunk) => self.apply_chunk(chunk, false),
-            acp::SessionUpdate::AgentThoughtChunk(chunk) => self.apply_chunk(chunk, true),
+            acp::SessionUpdate::AgentMessageChunk(chunk) => self.apply_chunk(chunk, Stream::Text),
+            acp::SessionUpdate::AgentThoughtChunk(chunk) => self.apply_chunk(chunk, Stream::Thought),
+            acp::SessionUpdate::UserMessageChunk(chunk) if self.child => self.apply_chunk(chunk, Stream::User),
             acp::SessionUpdate::ToolCall(tc) => Some(self.apply_tool_call(tc)),
             acp::SessionUpdate::ToolCallUpdate(u) => self.apply_tool_update(u),
             _ => None,
         }
+    }
+
+    /// Append a user message we sent ourselves (a steer to a subagent — opencode
+    /// forwards user parts only in replay, never live). Always its own block.
+    pub fn push_user(&mut self, text: &str) -> BlockDelta {
+        let key = format!("steer.{}", self.counter + 1);
+        self.append_text(Stream::User, Some(key), text)
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -78,10 +106,10 @@ impl TurnAssembler {
         format!("{prefix}-{}", self.counter)
     }
 
-    fn apply_chunk(&mut self, chunk: &acp::ContentChunk, is_thought: bool) -> Option<BlockDelta> {
+    fn apply_chunk(&mut self, chunk: &acp::ContentChunk, stream: Stream) -> Option<BlockDelta> {
         let msg_id = chunk.message_id.as_ref().map(|m| m.0.to_string());
         match &chunk.content {
-            acp::ContentBlock::Text(t) => Some(self.append_text(is_thought, msg_id, &t.text)),
+            acp::ContentBlock::Text(t) => Some(self.append_text(stream, msg_id, &t.text)),
             acp::ContentBlock::Image(img) => {
                 let url = img.uri.clone().unwrap_or_else(|| format!("data:{};base64,{}", img.mime_type, img.data));
                 let block_id = self.next_id("file");
@@ -92,21 +120,12 @@ impl TurnAssembler {
         }
     }
 
-    fn append_text(&mut self, is_thought: bool, msg_id: Option<String>, text: &str) -> BlockDelta {
+    fn append_text(&mut self, stream: Stream, msg_id: Option<String>, text: &str) -> BlockDelta {
         // Find the block this chunk continues: by messageId, else the last block
         // of this stream when the chunk is unkeyed.
         let existing = match &msg_id {
-            Some(k) => {
-                let map = if is_thought { &self.thought_idx } else { &self.text_idx };
-                map.get(k).copied()
-            }
-            None => {
-                if is_thought {
-                    self.last_thought
-                } else {
-                    self.last_text
-                }
-            }
+            Some(k) => self.idx_map(stream).get(k).copied(),
+            None => *self.last(stream),
         };
 
         // Only continue a block that is still the TAIL of the transcript. Once
@@ -118,13 +137,19 @@ impl TurnAssembler {
 
         if let Some(idx) = existing {
             match &mut self.blocks[idx] {
-                Block::Text { text: t, .. } | Block::Reasoning { text: t, .. } => t.push_str(text),
+                Block::Text { text: t, .. } | Block::Reasoning { text: t, .. } | Block::User { text: t, .. } => {
+                    t.push_str(text)
+                }
                 _ => {}
             }
             return BlockDelta { index: idx, text_append: Some(text.to_string()) };
         }
 
-        let prefix = if is_thought { "thought" } else { "text" };
+        let prefix = match stream {
+            Stream::Text => "text",
+            Stream::Thought => "thought",
+            Stream::User => "user",
+        };
         // Keyed ids get a uniquifying counter: the same messageId can open a
         // second block after a tool call, and block ids must stay unique (the
         // frontend upserts by blockId).
@@ -135,33 +160,49 @@ impl TurnAssembler {
             }
             None => self.next_id(prefix),
         };
-        let block = if is_thought {
-            Block::Reasoning { block_id, text: text.to_string() }
-        } else {
-            Block::Text { block_id, text: text.to_string() }
+        let text = text.to_string();
+        let block = match stream {
+            Stream::Text => Block::Text { block_id, text },
+            Stream::Thought => Block::Reasoning { block_id, text },
+            Stream::User => Block::User { block_id, text },
         };
         self.blocks.push(block);
         let idx = self.blocks.len() - 1;
         if let Some(k) = msg_id {
-            if is_thought {
-                self.thought_idx.insert(k, idx);
-            } else {
-                self.text_idx.insert(k, idx);
-            }
+            self.idx_map(stream).insert(k, idx);
         }
-        if is_thought {
-            self.last_thought = Some(idx);
-        } else {
-            self.last_text = Some(idx);
-        }
+        *self.last(stream) = Some(idx);
         BlockDelta { index: idx, text_append: None }
+    }
+
+    fn idx_map(&mut self, stream: Stream) -> &mut HashMap<String, usize> {
+        match stream {
+            Stream::Text => &mut self.text_idx,
+            Stream::Thought => &mut self.thought_idx,
+            Stream::User => &mut self.user_idx,
+        }
+    }
+
+    fn last(&mut self, stream: Stream) -> &mut Option<usize> {
+        match stream {
+            Stream::Text => &mut self.last_text,
+            Stream::Thought => &mut self.last_thought,
+            Stream::User => &mut self.last_user,
+        }
     }
 
     fn apply_tool_call(&mut self, tc: &acp::ToolCall) -> BlockDelta {
         let call_id = tc.tool_call_id.0.to_string();
-        self.tool_raw.insert(call_id.clone(), tc.clone());
+        // Strip opencode's per-edit LSP dump BEFORE it is retained: the raw
+        // call lives in `tool_raw` for the whole turn, and 139 edits × 18 MB
+        // is 2.5 GB of RAM for nothing.
+        let mut tc = tc.clone();
+        if let Some(raw) = tc.raw_output.as_mut() {
+            strip_diagnostics(raw);
+        }
         let times = self.stamp(&call_id, tc.status);
-        let block = Block::Tool(Box::new(tool_block(tc, times)));
+        let block = Block::Tool(Box::new(tool_block(&tc, times)));
+        self.tool_raw.insert(call_id.clone(), tc);
         self.upsert_tool(call_id, block)
     }
 
@@ -174,7 +215,11 @@ impl TurnAssembler {
             .tool_raw
             .entry(call_id.clone())
             .or_insert_with(|| acp::ToolCall::new(u.tool_call_id.clone(), String::new()));
-        raw.update(u.fields.clone());
+        let mut fields = u.fields.clone();
+        if let Some(raw) = fields.raw_output.as_mut() {
+            strip_diagnostics(raw);
+        }
+        raw.update(fields);
         let status = raw.status;
         let raw = raw.clone();
         let times = self.stamp(&call_id, status);
@@ -184,9 +229,14 @@ impl TurnAssembler {
 
     /// Upsert a tool block by its `call_id`: replace the existing block in
     /// place, or append and index a new one.
-    fn upsert_tool(&mut self, call_id: String, block: Block) -> BlockDelta {
+    fn upsert_tool(&mut self, call_id: String, mut block: Block) -> BlockDelta {
         let idx = match self.tool_idx.get(&call_id) {
             Some(&idx) => {
+                // The block is re-derived from the raw ACP call on every update;
+                // the subagent peek is manager-owned state, so carry it over.
+                if let (Block::Tool(old), Block::Tool(new)) = (&mut self.blocks[idx], &mut block) {
+                    new.subagent = old.subagent.take();
+                }
                 self.blocks[idx] = block;
                 idx
             }
@@ -277,7 +327,7 @@ fn tool_block(tc: &acp::ToolCall, times: (i64, Option<i64>)) -> ToolBlock {
             _ => {}
         }
     }
-    ToolBlock {
+    let mut block = ToolBlock {
         block_id: format!("tool-{call_id}"),
         call_id,
         name: tool_name(tc),
@@ -294,7 +344,15 @@ fn tool_block(tc: &acp::ToolCall, times: (i64, Option<i64>)) -> ToolBlock {
         raw_output: tc.raw_output.clone(),
         started_at: Some(times.0),
         ended_at: times.1,
-    }
+        subagent: None,
+        summary: None,
+        light: false,
+    };
+    // Engines attach unbounded payloads (opencode: whole-project LSP
+    // diagnostics per edit); cap them here so nothing downstream — store,
+    // events, snapshot — ever sees them.
+    block.bound_payloads();
+    block
 }
 
 fn category_str(c: &acp::SessionConfigOptionCategory) -> String {
@@ -454,6 +512,58 @@ mod tests {
             }
             _ => panic!("expected tool block"),
         }
+    }
+
+    #[test]
+    fn diagnostics_are_stripped_from_the_retained_raw_call_on_arrival() {
+        let raw = |n: usize| serde_json::json!({ "exitCode": 0, "metadata": { "diagnostics": vec!["e"; n], "ok": 1 } });
+        let mut a = TurnAssembler::new();
+        let mut call = acp::ToolCall::new("c1", "Edit a.rs");
+        call.raw_output = Some(raw(3));
+        a.apply(&acp::SessionUpdate::ToolCall(call));
+        let mut fields = acp::ToolCallUpdateFields::default();
+        fields.raw_output = Some(raw(5));
+        a.apply(&acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new("c1", fields)));
+        // Both the retained ACP call and the derived block hold the rest of
+        // the metadata, minus the dump.
+        let expect = serde_json::json!({ "exitCode": 0, "metadata": { "ok": 1 } });
+        assert_eq!(a.tool_raw["c1"].raw_output, Some(expect.clone()));
+        let Block::Tool(t) = &a.blocks[0] else { panic!("expected tool block") };
+        assert_eq!(t.raw_output, Some(expect));
+    }
+
+    #[test]
+    fn user_chunks_become_blocks_only_in_a_child_assembler() {
+        let chunk = acp::SessionUpdate::UserMessageChunk(
+            acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new("list the files"))).message_id("u1"),
+        );
+        let mut main = TurnAssembler::new();
+        assert!(main.apply(&chunk).is_none(), "the main session owns its user entries");
+        let mut child = TurnAssembler::for_child();
+        child.apply(&chunk);
+        child.apply(&chunk);
+        assert_eq!(
+            child.blocks,
+            vec![Block::User { block_id: "user-u1.1".into(), text: "list the fileslist the files".into() }]
+        );
+    }
+
+    #[test]
+    fn a_tool_update_keeps_the_subagent_peek() {
+        let mut a = TurnAssembler::new();
+        a.apply(&acp::SessionUpdate::ToolCall(acp::ToolCall::new("c1", "Task").kind(acp::ToolKind::Think)));
+        let Block::Tool(t) = &mut a.blocks[0] else { panic!() };
+        t.subagent = Some(crate::chat::model::SubagentView {
+            session_id: "ses_child".into(),
+            status: crate::chat::model::SubagentStatus::Running,
+            blocks: vec![],
+        });
+        let mut fields = acp::ToolCallUpdateFields::default();
+        fields.status = Some(acp::ToolCallStatus::Completed);
+        a.apply(&acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new("c1", fields)));
+        let Block::Tool(t) = &a.blocks[0] else { panic!() };
+        assert_eq!(t.status, ToolStatus::Completed);
+        assert_eq!(t.subagent.as_ref().map(|s| s.session_id.as_str()), Some("ses_child"));
     }
 
     #[test]

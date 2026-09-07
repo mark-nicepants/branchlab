@@ -23,8 +23,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::chat::events;
 use crate::chat::model::AssistantEntry;
 use crate::chat::model::{
-    compute_collapse, Attachment, Block, CollapseSummary, ConfigOption, Conversation, Entry, Seq, SessionReason,
-    SetupStep, SystemEntry, SystemKind, TurnOrigin, TurnStatus, UsageInfo, UserEntry,
+    compute_collapse, find_tool, lighten_entries, Attachment, Block, CollapseSummary, ConfigOption, Conversation,
+    Entry, Seq, SessionReason, SetupStep, SubagentStatus, SubagentView, SystemEntry, SystemKind, ToolBlock, ToolStatus,
+    TurnOrigin, TurnStatus, UsageInfo, UserEntry,
 };
 use crate::chat::store::ChatDb;
 use crate::engine::assembler::{RawUpdate, TurnAssembler};
@@ -69,6 +70,10 @@ struct LiveTurn {
     /// newest state was throttled and not yet emitted.
     last_emit: Option<std::time::Instant>,
     pending_emit: Option<usize>,
+    /// Running subagents: child session id -> (parent tool call id, the
+    /// child's own assembler). Its blocks are mirrored into the parent tool
+    /// block's `subagent.blocks`; dropped once that tool call goes terminal.
+    children: HashMap<String, (String, TurnAssembler)>,
 }
 
 struct ConvState {
@@ -149,6 +154,10 @@ impl ChatManager {
         let (turn_tx, _) = broadcast::channel(256);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner { app, db: Mutex::new(db), convs: Mutex::new(HashMap::new()), turn_tx, event_tx });
+        // Shrink pre-bounding entries off the setup thread (~5 s for a 1 GB
+        // db) so the first paint doesn't wait on it.
+        let repair_inner = Arc::clone(&inner);
+        tauri::async_runtime::spawn_blocking(move || repair_inner.repair_store());
         let loop_inner = Arc::clone(&inner);
         crate::util::spawn_watched(
             "chat",
@@ -193,24 +202,61 @@ impl ChatManager {
         self.inner.convs.lock_safe().get(workspace_id).map(|c| c.todos.clone()).unwrap_or_default()
     }
 
-    /// Read a page of history (newest `limit`, or before `before_seq`).
+    /// Read a page of history (newest `limit`, or before `before_seq`). Tool
+    /// blocks go out LIGHT (`ToolBlock::lighten`): a snapshot page carries
+    /// summaries, and the UI fetches a block's output/diff on expand via
+    /// `block_detail`. Live `chat:block` deltas stay full.
     pub fn snapshot(&self, workspace_id: &str, before_seq: Option<Seq>, limit: i64) -> Result<ChatSnapshot, String> {
         let convs = self.inner.convs.lock_safe();
         let db = self.inner.db.lock_safe();
         let Some(conv) = db.get_conversation(workspace_id)? else {
             return Ok(ChatSnapshot { entries: Vec::new(), has_more: false, config: Vec::new(), commands: Vec::new() });
         };
-        let entries = match before_seq {
+        let t = std::time::Instant::now();
+        let mut entries = match before_seq {
             Some(before) => db.entries_before(&conv.id, before, limit)?,
             None => db.recent_entries(&conv.id, limit)?,
         };
+        let read_ms = t.elapsed().as_millis();
         let has_more = entries
             .first()
             .map(|e| e.seq())
             .is_some_and(|oldest| db.entries_before(&conv.id, oldest, 1).map(|v| !v.is_empty()).unwrap_or(false));
+        let t = std::time::Instant::now();
+        lighten_entries(&mut entries);
+        let light_ms = t.elapsed().as_millis();
+        let blocks: usize = entries.iter().map(|e| if let Entry::Assistant(a) = e { a.blocks.len() } else { 0 }).sum();
+        // The page as IPC ships it — the cost this exists to keep visible.
+        let bytes = serde_json::to_vec(&entries).map(|v| v.len()).unwrap_or(0);
+        crate::logf!(
+            "perf",
+            "{} ws={workspace_id} entries={} blocks={blocks} bytes={bytes} read_ms={read_ms} light_ms={light_ms}",
+            if before_seq.is_some() { "chat_history" } else { "chat_open" },
+            entries.len()
+        );
         let (config, commands) =
             convs.get(workspace_id).map(|c| (c.config.clone(), c.commands.clone())).unwrap_or_default();
         Ok(ChatSnapshot { entries, has_more, config, commands })
+    }
+
+    /// The FULL (bounded) tool block a light snapshot stood in for: the live
+    /// turn's in-memory blocks if that's where it is, else the entry in SQLite.
+    /// Searches subagent transcripts too.
+    pub fn block_detail(&self, workspace_id: &str, entry_seq: Seq, block_id: &str) -> Result<ToolBlock, String> {
+        let convs = self.inner.convs.lock_safe();
+        if let Some(conv) = convs.get(workspace_id) {
+            if conv.current.as_ref().is_some_and(|c| c.seq == entry_seq) {
+                if let Some(t) = find_tool(&conv.assembler.blocks, block_id) {
+                    return Ok(t.clone());
+                }
+            }
+        }
+        let db = self.inner.db.lock_safe();
+        drop(convs);
+        let conv = db.get_conversation(workspace_id)?.ok_or("no conversation")?;
+        let entry = db.get_entry(&conv.id, entry_seq)?.ok_or_else(|| format!("no entry seq={entry_seq}"))?;
+        let Entry::Assistant(a) = &entry else { return Err(format!("entry seq={entry_seq} is not a turn")) };
+        find_tool(&a.blocks, block_id).cloned().ok_or_else(|| format!("no tool block {block_id} in seq={entry_seq}"))
     }
 
     /// Send a user message. `display` is shown in the UI; `sent` goes to the AI.
@@ -290,6 +336,7 @@ impl ChatManager {
             last_persist: None,
             last_emit: None,
             pending_emit: None,
+            children: HashMap::new(),
         });
 
         let inputs = build_inputs(&sent, &attachments);
@@ -383,6 +430,37 @@ impl ChatManager {
         for (_id, tx) in conv.pending_perms.drain() {
             let _ = tx.send(None);
         }
+        Ok(())
+    }
+
+    /// Steer a running subagent: append `text` to its child session. The steer
+    /// shows up in the peek at once (opencode never echoes live user parts);
+    /// the child's reply streams back as ordinary child updates.
+    pub fn subagent_send(&self, workspace_id: &str, session_id: &str, text: String) -> Result<(), String> {
+        let mut convs = self.inner.convs.lock_safe();
+        let conv = convs.get_mut(workspace_id).ok_or("no active conversation for this workspace")?;
+        let engine = conv.engine.as_ref().ok_or("the engine isn't running for this workspace")?;
+        let cur = conv.current.as_mut().ok_or("no turn is in progress")?;
+        let (call_id, asm) = cur.children.get_mut(session_id).ok_or("that subagent is not running")?;
+        asm.push_user(&text);
+        let (call_id, blocks) = (call_id.clone(), asm.blocks.clone());
+        engine.send(EngineCommand::PromptChild { session_id: session_id.to_string(), text });
+        crate::logf!("chat", "subagent steer ws={workspace_id} session={session_id}");
+        let flush = self.inner.mirror_subagent(workspace_id, conv, &call_id, blocks, true);
+        self.inner.flush_live(workspace_id, convs, flush);
+        Ok(())
+    }
+
+    /// Abort a running subagent (its parent `task` call then fails as cancelled).
+    pub fn subagent_cancel(&self, workspace_id: &str, session_id: &str) -> Result<(), String> {
+        let convs = self.inner.convs.lock_safe();
+        let conv = convs.get(workspace_id).ok_or("no active conversation for this workspace")?;
+        let engine = conv.engine.as_ref().ok_or("the engine isn't running for this workspace")?;
+        let running = conv.current.as_ref().is_some_and(|c| c.children.contains_key(session_id));
+        if !running {
+            return Err("that subagent is not running".into());
+        }
+        engine.send(EngineCommand::CancelChild { session_id: session_id.to_string() });
         Ok(())
     }
 
@@ -779,6 +857,38 @@ impl Inner {
                 events::emit_config(&self.app, ws, &conv.config);
             }
             EngineEvent::Update(u) => self.handle_update(ws, *u),
+            EngineEvent::ChildStarted { call_id, session_id } => {
+                let mut convs = self.convs.lock_safe();
+                let Some(conv) = convs.get_mut(ws) else { return };
+                let Some(cur) = conv.current.as_mut() else { return };
+                if tool_index(&conv.assembler.blocks, &call_id).is_none() {
+                    crate::logf!("chat", "subagent for unknown tool call ws={ws} call={call_id} — ignored");
+                    return;
+                }
+                cur.children.insert(session_id.clone(), (call_id.clone(), TurnAssembler::for_child()));
+                let idx = tool_index(&conv.assembler.blocks, &call_id).expect("checked above");
+                if let Block::Tool(t) = &mut conv.assembler.blocks[idx] {
+                    t.subagent = Some(SubagentView { session_id, status: SubagentStatus::Running, blocks: Vec::new() });
+                }
+                let flush = self.after_block_change(ws, conv, idx, true);
+                self.flush_live(ws, convs, flush);
+            }
+            EngineEvent::ChildUpdate { session_id, update } => {
+                let mut convs = self.convs.lock_safe();
+                let Some(conv) = convs.get_mut(ws) else { return };
+                // A child that already finished (or was never attached) is
+                // dropped here — never merged into the main turn.
+                let applied = conv.current.as_mut().and_then(|cur| cur.children.get_mut(&session_id)).and_then(
+                    |(call_id, asm)| {
+                        // ponytail: clones the child's blocks per update; they
+                        // are small (one subagent transcript), see mirror_subagent.
+                        asm.apply(&update).map(|d| (call_id.clone(), asm.blocks.clone(), d.text_append.is_none()))
+                    },
+                );
+                let Some((call_id, blocks, block_level)) = applied else { return };
+                let flush = self.mirror_subagent(ws, conv, &call_id, blocks, block_level);
+                self.flush_live(ws, convs, flush);
+            }
             EngineEvent::Plan(entries) => {
                 let todos: Vec<events::Todo> =
                     entries.into_iter().map(|e| events::Todo { content: e.content, status: e.status }).collect();
@@ -894,85 +1004,142 @@ impl Inner {
 
         // Block-producing updates fold into the live turn via the assembler.
         // The SQLite flush is decided here but performed after `convs` is
-        // released (see below), so a click on Stop / a config change doesn't
-        // queue behind the write.
+        // released (see `flush_live`), so a click on Stop / a config change
+        // doesn't queue behind the write.
         let mut flush: Option<Entry> = None;
         if conv.current.is_some() {
             if let Some(delta) = conv.assembler.apply(&update) {
-                if let Some(cur) = &mut conv.current {
-                    let seq = cur.seq;
-                    let started = !cur.streaming;
-                    cur.streaming = true;
-                    let block_level = delta.text_append.is_none();
-                    // Every block event carries the FULL authoritative block —
-                    // the frontend upserts by blockId, so delivery glitches
-                    // (a duplicated, reordered, or dropped event) can never
-                    // corrupt the rendered text the way incremental appends
-                    // could (§thought-doubling). Re-sending the growing string
-                    // per token is O(n²) bytes per turn, so token appends are
-                    // throttled to ~30 emits/s per block; block-level updates
-                    // (new block, status/tool change) go out immediately, and
-                    // a block change first flushes the previous block's
-                    // throttled state. Turn end re-sends the whole entry.
-                    if let Some(prev) = cur.pending_emit.take().filter(|&i| i != delta.index) {
-                        events::emit_block(&self.app, ws, seq, &conv.assembler.blocks[prev]);
-                    }
-                    let full = &conv.assembler.blocks[delta.index];
-                    let emit_due = cur.last_emit.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(33));
-                    if block_level || emit_due {
-                        cur.last_emit = Some(std::time::Instant::now());
-                        cur.pending_emit = None;
-                        events::emit_block(&self.app, ws, seq, full);
-                    } else {
-                        cur.pending_emit = Some(delta.index);
-                    }
-                    // opencode surfaces the plan/todo list as a `todowrite` tool
-                    // call (not an ACP `Plan`), so drive the composer's TodoButton
-                    // from the tool's `todos` input (§NOTES).
-                    if let Some(todos) = todos_from_block(full) {
-                        crate::logf!("chat", "todos from tool ws={ws} n={}", todos.len());
-                        events::emit_todos(&self.app, ws, &todos);
-                        conv.todos = todos;
-                    }
-                    if started {
-                        let origin = cur.origin;
-                        let _ = self.turn_tx.send(TurnEvent {
-                            workspace_id: ws.to_string(),
-                            origin,
-                            status: TurnStatus::Streaming,
-                        });
-                    }
-                    // Persist the live blocks continuously (block-level changes
-                    // immediately; token appends throttled) so a snapshot taken
-                    // mid-turn — switching workspaces, app restart — carries the
-                    // in-progress work instead of an empty entry.
-                    let due = cur.last_persist.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400));
-                    if block_level || due {
-                        cur.last_persist = Some(std::time::Instant::now());
-                        flush = Some(Entry::Assistant(AssistantEntry {
-                            seq: cur.seq,
-                            entry_id: cur.entry_id.clone(),
-                            status: TurnStatus::Streaming,
-                            origin: cur.origin,
-                            blocks: conv.assembler.blocks.clone(),
-                            summary: compute_collapse(&conv.assembler.blocks, true),
-                            usage: None, // usage arrives only at turn end
-                            started_at: cur.started_at,
-                            ended_at: None,
-                        }));
-                    }
+                if let Some(cur) = conv.current.as_mut() {
+                    close_subagent(cur, &mut conv.assembler.blocks[delta.index]);
                 }
+                flush = self.after_block_change(ws, conv, delta.index, delta.text_append.is_none());
             }
         }
-        if let Some(entry) = flush {
-            // Take `db` BEFORE releasing `convs` (the convs→db order every
-            // other path uses): a concurrent finish_turn then can't slip its
-            // terminal write in ahead of this stale streaming snapshot.
-            let db = self.db.lock_safe();
-            drop(convs);
-            if let Err(e) = db.update_entry(&entry) {
-                crate::logf!("chat", "streaming flush FAILED ws={ws} seq={}: {e}", entry.seq());
+        self.flush_live(ws, convs, flush);
+    }
+
+    /// Copy a subagent's transcript into its parent tool block and emit that
+    /// block. `blocks` is the child's current block list.
+    fn mirror_subagent(
+        &self,
+        ws: &str,
+        conv: &mut ConvState,
+        call_id: &str,
+        blocks: Vec<Block>,
+        block_level: bool,
+    ) -> Option<Entry> {
+        let idx = tool_index(&conv.assembler.blocks, call_id)?;
+        if let Block::Tool(t) = &mut conv.assembler.blocks[idx] {
+            if let Some(sub) = &mut t.subagent {
+                sub.blocks = blocks;
             }
+        }
+        self.after_block_change(ws, conv, idx, block_level)
+    }
+
+    /// The live turn's block at `index` changed: emit it (block-level changes
+    /// at once, token appends throttled), derive todos, mark the turn
+    /// streaming, and decide whether the entry is due for a SQLite flush —
+    /// returned for the caller to write once `convs` is released.
+    fn after_block_change(&self, ws: &str, conv: &mut ConvState, index: usize, block_level: bool) -> Option<Entry> {
+        let cur = conv.current.as_mut()?;
+        let seq = cur.seq;
+        let started = !cur.streaming;
+        cur.streaming = true;
+        // Every block event carries the FULL authoritative block —
+        // the frontend upserts by blockId, so delivery glitches
+        // (a duplicated, reordered, or dropped event) can never
+        // corrupt the rendered text the way incremental appends
+        // could (§thought-doubling). Re-sending the growing string
+        // per token is O(n²) bytes per turn, so token appends are
+        // throttled to ~30 emits/s per block; block-level updates
+        // (new block, status/tool change) go out immediately, and
+        // a block change first flushes the previous block's
+        // throttled state. Turn end re-sends the whole entry.
+        if let Some(prev) = cur.pending_emit.take().filter(|&i| i != index) {
+            events::emit_block(&self.app, ws, seq, &conv.assembler.blocks[prev]);
+        }
+        let full = &conv.assembler.blocks[index];
+        let emit_due = cur.last_emit.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(33));
+        if block_level || emit_due {
+            cur.last_emit = Some(std::time::Instant::now());
+            cur.pending_emit = None;
+            events::emit_block(&self.app, ws, seq, full);
+        } else {
+            cur.pending_emit = Some(index);
+        }
+        // opencode surfaces the plan/todo list as a `todowrite` tool
+        // call (not an ACP `Plan`), so drive the composer's TodoButton
+        // from the tool's `todos` input (§NOTES).
+        if let Some(todos) = todos_from_block(full) {
+            crate::logf!("chat", "todos from tool ws={ws} n={}", todos.len());
+            events::emit_todos(&self.app, ws, &todos);
+            conv.todos = todos;
+        }
+        if started {
+            let origin = cur.origin;
+            let _ =
+                self.turn_tx.send(TurnEvent { workspace_id: ws.to_string(), origin, status: TurnStatus::Streaming });
+        }
+        // Persist the live blocks continuously (block-level changes
+        // immediately; token appends throttled) so a snapshot taken
+        // mid-turn — switching workspaces, app restart — carries the
+        // in-progress work instead of an empty entry.
+        let due = cur.last_persist.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400));
+        if !(block_level || due) {
+            return None;
+        }
+        cur.last_persist = Some(std::time::Instant::now());
+        Some(Entry::Assistant(AssistantEntry {
+            seq: cur.seq,
+            entry_id: cur.entry_id.clone(),
+            status: TurnStatus::Streaming,
+            origin: cur.origin,
+            blocks: conv.assembler.blocks.clone(),
+            summary: compute_collapse(&conv.assembler.blocks, true),
+            usage: None, // usage arrives only at turn end
+            started_at: cur.started_at,
+            ended_at: None,
+        }))
+    }
+
+    /// Write a streaming snapshot decided under `convs`. Takes `db` BEFORE
+    /// releasing `convs` (the convs→db order every other path uses): a
+    /// concurrent finish_turn then can't slip its terminal write in ahead of
+    /// this stale streaming snapshot.
+    fn flush_live(&self, ws: &str, convs: std::sync::MutexGuard<'_, HashMap<String, ConvState>>, entry: Option<Entry>) {
+        let Some(entry) = entry else { return };
+        let db = self.db.lock_safe();
+        drop(convs);
+        if let Err(e) = db.update_entry(&entry) {
+            crate::logf!("chat", "streaming flush FAILED ws={ws} seq={}: {e}", entry.seq());
+        }
+    }
+
+    /// One-off repair of oversized entries (see `ChatDb::oversized_seqs`),
+    /// taking the store mutex per row so a concurrent `chat_open` waits on
+    /// one rewrite rather than the whole pass; then compact + WAL truncate.
+    fn repair_store(&self) {
+        let seqs = match self.db.lock_safe().oversized_seqs() {
+            Ok(s) => s,
+            Err(e) => return crate::logf!("store", "repair scan failed: {e}"),
+        };
+        let t = std::time::Instant::now();
+        if !seqs.is_empty() {
+            crate::logf!("store", "repair start: {} oversized entr(y/ies)", seqs.len());
+        }
+        let mut saved = 0u64;
+        for seq in &seqs {
+            match self.db.lock_safe().repair_entry(*seq) {
+                Ok(n) => saved += n,
+                Err(e) => crate::logf!("store", "repair seq={seq} failed: {e}"),
+            }
+        }
+        if let Err(e) = self.db.lock_safe().compact(saved) {
+            crate::logf!("store", "compact failed: {e}");
+        }
+        if !seqs.is_empty() {
+            crate::logf!("store", "repair done: saved {saved} bytes in {} ms", t.elapsed().as_millis());
         }
     }
 
@@ -991,9 +1158,16 @@ impl Inner {
             }
         }
         drop(convs);
-        // The full terminal entry FIRST (authoritative blocks — the live view
-        // must end exactly equal to what the DB holds), then the turn status.
-        events::emit_entry(&self.app, ws, &closed.entry);
+        // The terminal entry FIRST (authoritative block LIST — the live view
+        // must end with exactly the blocks the DB holds), then the turn
+        // status. Tool payloads go out light: the UI already has every block
+        // from the `chat:block` stream, so a 200-tool turn must not re-ship
+        // 200 outputs at turn end (`light` blocks are fetched on expand).
+        let mut light = closed.entry.clone();
+        if let Entry::Assistant(a) = &mut light {
+            crate::chat::model::lighten_blocks(&mut a.blocks);
+        }
+        events::emit_entry(&self.app, ws, &light);
         events::emit_turn(&self.app, ws, seq, closed.status, &closed.summary, usage.as_ref(), Some(closed.ended_at));
         if let Some(text) = closed.err_text {
             crate::logf!("chat", "turn failed ws={ws} seq={seq}: {text}");
@@ -1105,7 +1279,8 @@ fn close_turn(conv: &mut ConvState, stop: &StopKind, usage: Option<UsageInfo>, n
         StopKind::Refusal => (TurnStatus::Failed, Some("The agent declined to continue.".to_string())),
         StopKind::Error(e) => (TurnStatus::Failed, Some(e.clone())),
     };
-    let blocks = std::mem::take(&mut conv.assembler).blocks;
+    let mut blocks = std::mem::take(&mut conv.assembler).blocks;
+    seal_subagents(&mut blocks, stop);
     let summary = compute_collapse(&blocks, true);
     let entry = Entry::Assistant(AssistantEntry {
         seq: cur.seq,
@@ -1122,6 +1297,52 @@ fn close_turn(conv: &mut ConvState, stop: &StopKind, usage: Option<UsageInfo>, n
         let _ = tx.send(None);
     }
     Some(ClosedTurn { entry, status, summary, origin: cur.origin, ended_at: now, err_text })
+}
+
+/// Index of the tool block for `call_id` in a turn's blocks.
+fn tool_index(blocks: &[Block], call_id: &str) -> Option<usize> {
+    blocks.iter().position(|b| matches!(b, Block::Tool(t) if t.call_id == call_id))
+}
+
+/// The subagent status a finished `task` tool call implies: `None` while the
+/// call is still pending/running. A cancelled child surfaces as a FAILED tool
+/// whose output says "Task cancelled" — shown as cancelled, not failed.
+fn subagent_status(tool: ToolStatus, output: Option<&str>) -> Option<SubagentStatus> {
+    match tool {
+        ToolStatus::Completed => Some(SubagentStatus::Completed),
+        ToolStatus::Failed if output.is_some_and(|o| o.contains("Task cancelled")) => Some(SubagentStatus::Cancelled),
+        ToolStatus::Failed => Some(SubagentStatus::Failed),
+        ToolStatus::Pending | ToolStatus::Running => None,
+    }
+}
+
+/// A `task` tool block that just went terminal closes its subagent peek:
+/// status derived from the tool's outcome, and the child's assembler dropped
+/// (late child events are then ignored — never merged into the main turn).
+fn close_subagent(cur: &mut LiveTurn, block: &mut Block) {
+    let Block::Tool(t) = block else { return };
+    let Some(sub) = t.subagent.as_mut().filter(|s| s.status == SubagentStatus::Running) else { return };
+    let text = t.output.clone().or_else(|| t.raw_output.as_ref().map(|v| v.to_string()));
+    if let Some(status) = subagent_status(t.status, text.as_deref()) {
+        sub.status = status;
+        cur.children.remove(&sub.session_id);
+    }
+}
+
+/// A finished turn never leaves a subagent `running`: the child died with the
+/// turn (cancelled along with it, failed otherwise).
+fn seal_subagents(blocks: &mut [Block], stop: &StopKind) {
+    let status = match stop {
+        StopKind::Cancelled => SubagentStatus::Cancelled,
+        _ => SubagentStatus::Failed,
+    };
+    for b in blocks {
+        if let Block::Tool(t) = b {
+            if let Some(sub) = t.subagent.as_mut().filter(|s| s.status == SubagentStatus::Running) {
+                sub.status = status;
+            }
+        }
+    }
 }
 
 fn with_seq(mut entry: Entry, seq: Seq) -> Entry {
@@ -1213,6 +1434,7 @@ mod tests {
             last_persist: None,
             last_emit: None,
             pending_emit: None,
+            children: HashMap::new(),
         });
     }
 
@@ -1463,6 +1685,9 @@ mod tests {
             raw_output: None,
             started_at: None,
             ended_at: None,
+            subagent: None,
+            summary: None,
+            light: false,
         }))
     }
 
@@ -1492,6 +1717,82 @@ mod tests {
         assert_eq!(todos.len(), 2);
         assert_eq!(todos[0].status, "pending");
         assert_eq!(todos[1].content, "");
+    }
+
+    // ── subagent (task tool) peek ───────────────────────────────────────────
+
+    fn running_subagent(call_id: &str, session: &str) -> Block {
+        let Block::Tool(mut t) = tool_block("task", serde_json::json!({})) else { unreachable!() };
+        t.call_id = call_id.into();
+        t.status = ToolStatus::Running;
+        t.subagent = Some(SubagentView { session_id: session.into(), status: SubagentStatus::Running, blocks: vec![] });
+        Block::Tool(t)
+    }
+
+    fn sub_status(b: &Block) -> SubagentStatus {
+        let Block::Tool(t) = b else { panic!("tool") };
+        t.subagent.as_ref().unwrap().status
+    }
+
+    #[test]
+    fn a_finished_task_tool_maps_to_the_subagent_status() {
+        assert_eq!(subagent_status(ToolStatus::Completed, None), Some(SubagentStatus::Completed));
+        assert_eq!(subagent_status(ToolStatus::Failed, Some("boom")), Some(SubagentStatus::Failed));
+        assert_eq!(subagent_status(ToolStatus::Failed, Some("Error: Task cancelled")), Some(SubagentStatus::Cancelled));
+        assert_eq!(subagent_status(ToolStatus::Running, None), None);
+        assert_eq!(subagent_status(ToolStatus::Pending, None), None);
+    }
+
+    #[test]
+    fn a_terminal_task_tool_closes_its_peek_and_drops_the_child() {
+        let mut c = conv();
+        start_turn(&mut c);
+        c.current.as_mut().unwrap().children.insert("ses_c".into(), ("call-1".into(), TurnAssembler::for_child()));
+        let mut block = running_subagent("call-1", "ses_c");
+        // Still running: nothing changes, and the child keeps streaming.
+        close_subagent(c.current.as_mut().unwrap(), &mut block);
+        assert_eq!(sub_status(&block), SubagentStatus::Running);
+        assert!(c.current.as_ref().unwrap().children.contains_key("ses_c"));
+        // Completed: sealed, child dropped so late events are ignored.
+        if let Block::Tool(t) = &mut block {
+            t.status = ToolStatus::Completed;
+        }
+        close_subagent(c.current.as_mut().unwrap(), &mut block);
+        assert_eq!(sub_status(&block), SubagentStatus::Completed);
+        assert!(c.current.as_ref().unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn closing_the_turn_never_leaves_a_subagent_running() {
+        let mut c = conv();
+        start_turn(&mut c);
+        c.assembler.blocks = vec![running_subagent("call-1", "ses_c"), text("t", "…")];
+        let closed = close_turn(&mut c, &StopKind::Cancelled, None, 5_000).unwrap();
+        assert_eq!(sub_status(&assistant(&closed.entry).blocks[0]), SubagentStatus::Cancelled);
+
+        let mut c = conv();
+        start_turn(&mut c);
+        c.assembler.blocks = vec![running_subagent("call-1", "ses_c")];
+        let closed = close_turn(&mut c, &StopKind::Error("engine closed".into()), None, 5_000).unwrap();
+        assert_eq!(sub_status(&assistant(&closed.entry).blocks[0]), SubagentStatus::Failed);
+
+        // An already-finished subagent keeps its own outcome.
+        let mut c = conv();
+        start_turn(&mut c);
+        let mut done = running_subagent("call-1", "ses_c");
+        if let Block::Tool(t) = &mut done {
+            t.subagent.as_mut().unwrap().status = SubagentStatus::Completed;
+        }
+        c.assembler.blocks = vec![done];
+        let closed = close_turn(&mut c, &StopKind::Cancelled, None, 5_000).unwrap();
+        assert_eq!(sub_status(&assistant(&closed.entry).blocks[0]), SubagentStatus::Completed);
+    }
+
+    #[test]
+    fn tool_index_finds_the_block_by_call_id() {
+        let blocks = vec![text("t", "x"), running_subagent("call-9", "ses")];
+        assert_eq!(tool_index(&blocks, "call-9"), Some(1));
+        assert_eq!(tool_index(&blocks, "nope"), None);
     }
 
     #[test]

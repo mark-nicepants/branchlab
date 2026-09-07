@@ -19,6 +19,7 @@ import {
   renameWorkspaceBranch,
 } from "../lib/api";
 import { filterCommands, isSlashTyping } from "../lib/slash";
+import { providerOfModel } from "../lib/usage";
 import type { ChatPermissionEvent, Workspace } from "../lib/types";
 import { ActiveTodoStrip } from "./ActiveTodoStrip";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -35,6 +36,7 @@ import { ConfigSelect } from "./ConfigSelect";
 import { ModelSelector } from "./ModelSelector";
 import { usePreferences } from "./PreferencesProvider";
 import { SlashCommandPalette } from "./SlashCommandPalette";
+import { UsagePill } from "./UsagePill";
 
 /** Lifecycle actions exposed to the parent by the composer (commit/merge/push/pr). */
 export type WorkspaceAction = { prompt: string; display: string };
@@ -271,6 +273,12 @@ export function Chat({
     return m;
   }, [chat.permissions]);
 
+  // The active model's provider drives the composer's usage pill; the pill
+  // reads the usage snapshot itself so only this string crosses the boundary.
+  const activeProvider = providerOfModel(
+    chat.config.find((o) => o.category === "model")?.currentValue,
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div
@@ -330,6 +338,7 @@ export function Chat({
                 <MessageShell role="assistant">
                   <AssistantTurnView
                     entry={entry}
+                    workspaceId={workspace.id}
                     permissions={permsBySeq.get(entry.seq)}
                     onAnswerPermission={chat.answerPermission}
                   />
@@ -409,6 +418,7 @@ export function Chat({
           onSend={() => void send()}
           onStop={chat.abort}
           context={chat.context}
+          trailing={<UsagePill providerId={activeProvider} />}
           onKeyDown={(e) => {
             // The slash palette captures Enter/Tab first.
             if (showPalette && slashMatches.length > 0) {

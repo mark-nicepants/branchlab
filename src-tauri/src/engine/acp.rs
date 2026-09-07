@@ -13,16 +13,16 @@
 //! BranchLab [`EngineEvent`], so only the opaque block-producing updates cross
 //! into `chat/`, straight back into the assembler.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, CompactionStatus,
-    ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PermissionOptionKind, PlanEntryStatus,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigValueId, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StopReason, TextContent, Usage,
+    ContentBlock, ImageContent, InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
+    PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigValueId, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent, ToolKind, Usage,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, ConnectionTo};
@@ -32,7 +32,20 @@ use crate::engine::assembler::map_config_options;
 use crate::engine::{
     EngineCommand, EngineEvent, EngineHandle, PermChoice, PermissionReq, PlanItem, PromptInput, SlashCommand, StopKind,
 };
-use crate::util::LockExt;
+use crate::util::{now_ms, LockExt};
+
+/// Child (subagent) sessions on one connection, shared between the notification
+/// callback (routing) and the discovery tasks (registration).
+#[derive(Default)]
+struct Children {
+    /// child session id -> parent tool call id. Never pruned: a child event that
+    /// trails its tool call's terminal update must not leak into the main turn.
+    by_session: HashMap<String, String>,
+    /// Think-kind (`task`) tool call ids — the parents of child sessions.
+    think: HashSet<String>,
+    /// Think calls whose child discovery already started (one poll per call).
+    discovering: HashSet<String>,
+}
 
 /// Start an `opencode acp` engine for a workspace. Returns immediately; the
 /// connection is established on the async runtime and reports readiness via an
@@ -65,11 +78,20 @@ async fn run_connection(
     event_tx: mpsc::UnboundedSender<(String, EngineEvent)>,
     cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
 ) -> Result<(), String> {
+    // `opencode acp` runs an in-process HTTP server alongside the stdio
+    // protocol; pin it to a free loopback port so child (subagent) sessions can
+    // be discovered via GET /session/<id>/children — ACP itself never names the
+    // child a `task` tool spawned until the call is over.
+    let port = free_port()?;
     let agent = agent_client_protocol::AcpAgent::from_args([
         "opencode".to_string(),
         "acp".to_string(),
         "--cwd".to_string(),
         cwd.to_string_lossy().into_owned(),
+        "--hostname".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
     ])
     .map_err(|e| format!("build acp agent: {e}"))?;
 
@@ -77,10 +99,17 @@ async fn run_connection(
     // their session/update text is collected here (not forwarded to the manager
     // as transcript). Shared between the notification callback and the loop.
     let title_bufs: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let children: Arc<Mutex<Children>> = Arc::default();
+    // The main session id, once opened — child discovery only fires for its
+    // tool calls (never for title sessions or other children).
+    let main_sid: Arc<Mutex<Option<String>>> = Arc::default();
 
     let notif_tx = event_tx.clone();
     let notif_ws = ws.clone();
     let notif_bufs = Arc::clone(&title_bufs);
+    let notif_children = Arc::clone(&children);
+    let notif_main = Arc::clone(&main_sid);
+    let notif_cwd = cwd.clone();
     let perm_tx = event_tx.clone();
     let perm_ws = ws.clone();
     let loop_tx = event_tx.clone();
@@ -89,10 +118,13 @@ async fn run_connection(
     agent_client_protocol::Client
         .builder()
         .on_receive_notification(
-            move |n: SessionNotification, _cx| {
+            move |n: SessionNotification, cx: ConnectionTo<Agent>| {
                 let tx = notif_tx.clone();
                 let ws = notif_ws.clone();
                 let bufs = Arc::clone(&notif_bufs);
+                let children = Arc::clone(&notif_children);
+                let main_sid = Arc::clone(&notif_main);
+                let cwd = notif_cwd.clone();
                 async move {
                     // If this update belongs to a title session, collect its text
                     // instead of forwarding it as transcript.
@@ -108,11 +140,35 @@ async fn run_connection(
                             return Ok(());
                         }
                     }
+                    // A tracked child's update rides to the manager tagged with
+                    // its session id, never as main-turn transcript.
+                    if children.lock_safe().by_session.contains_key(&sid) {
+                        let _ = tx.send((ws, EngineEvent::ChildUpdate { session_id: sid, update: Box::new(n.update) }));
+                        return Ok(());
+                    }
                     // Log non-chunk updates (chunks are per-token and too noisy)
                     // so we can see exactly what opencode emits — plans, tool
                     // calls, config/mode updates — while reproducing an issue.
                     if let Some(label) = describe_update(&n.update) {
                         crate::logf!("acp", "update ws={ws} {label}");
+                    }
+                    // A `task` (Think) tool call on the main session spawns a
+                    // child session: find it and attach (off the dispatch loop —
+                    // this callback blocks further message processing).
+                    let is_main = main_sid.lock_safe().as_deref() == Some(sid.as_str());
+                    let think = think_call(&n.update, &mut children.lock_safe()).filter(|_| is_main);
+                    if let Some(call_id) = think {
+                        crate::logf!("acp", "subagent tool call ws={ws} call={call_id} — discovering child session");
+                        tauri::async_runtime::spawn(discover_child(
+                            cx.clone(),
+                            port,
+                            cwd,
+                            sid,
+                            call_id,
+                            children,
+                            tx.clone(),
+                            ws.clone(),
+                        ));
                     }
                     let _ = tx.send((ws, digest_update(n.update)));
                     Ok(())
@@ -152,13 +208,14 @@ async fn run_connection(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, move |conn: ConnectionTo<Agent>| async move {
-            run_loop(conn, cwd, resume, loop_tx, loop_ws, cmd_rx, title_bufs).await
+            run_loop(conn, cwd, resume, loop_tx, loop_ws, cmd_rx, title_bufs, main_sid).await
         })
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     conn: ConnectionTo<Agent>,
     cwd: PathBuf,
@@ -167,6 +224,7 @@ async fn run_loop(
     ws: String,
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
     title_bufs: Arc<Mutex<HashMap<String, String>>>,
+    main_sid: Arc<Mutex<Option<String>>>,
 ) -> Result<(), agent_client_protocol::Error> {
     // Advertise the (unstable) compaction capability so an agent that supports
     // it sends CompactionUpdate instead of silently compacting. opencode 1.18
@@ -194,6 +252,7 @@ async fn run_loop(
             (ns.session_id, ns.config_options)
         }
     };
+    *main_sid.lock_safe() = Some(session_id.0.to_string());
     let config = config_options.as_deref().map(map_config_options).unwrap_or_default();
     crate::logf!(
         "acp",
@@ -284,6 +343,28 @@ async fn run_loop(
             EngineCommand::Cancel => {
                 let _ = conn.send_notification(CancelNotification::new(session_id.clone()));
             }
+            EngineCommand::PromptChild { session_id, text } => {
+                // Like Prompt: the request blocks until the child idles, so it
+                // must not sit on the command loop. Its stream arrives as
+                // ChildUpdates; the response is only worth a log line.
+                let conn2 = conn.clone();
+                let ws2 = ws.clone();
+                tauri::async_runtime::spawn(async move {
+                    let req = PromptRequest::new(
+                        SessionId::new(session_id.clone()),
+                        vec![ContentBlock::Text(TextContent::new(text))],
+                    );
+                    let outcome = match conn2.send_request(req).block_task().await {
+                        Ok(r) => format!("{:?}", r.stop_reason),
+                        Err(e) => format!("ERR {e}"),
+                    };
+                    crate::logf!("acp", "subagent steer ended ws={ws2} session={session_id} {outcome}");
+                });
+            }
+            EngineCommand::CancelChild { session_id } => {
+                crate::logf!("acp", "subagent cancel ws={ws} session={session_id}");
+                let _ = conn.send_notification(CancelNotification::new(SessionId::new(session_id)));
+            }
             EngineCommand::Shutdown => break,
         }
     }
@@ -369,6 +450,118 @@ fn parse_generated_setup(raw: &str) -> Option<crate::engine::GeneratedSetup> {
         return None;
     }
     Some(crate::engine::GeneratedSetup { setup_script: setup, teardown_script: teardown, notes: clean(parsed.notes) })
+}
+
+/// A loopback port nothing is listening on right now (bind :0, read, release).
+/// The usual tiny race is irrelevant: `opencode acp` binds it milliseconds later.
+fn free_port() -> Result<u16, String> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| format!("pick port for opencode acp: {e}"))
+}
+
+/// If `u` is (an update to) a Think-kind tool call — opencode's `task` tool,
+/// the one that spawns a subagent — return its call id the FIRST time it is
+/// seen. Later updates of the same call return `None`.
+fn think_call(u: &SessionUpdate, children: &mut Children) -> Option<String> {
+    let id = match u {
+        SessionUpdate::ToolCall(tc) if tc.kind == ToolKind::Think => tc.tool_call_id.0.to_string(),
+        SessionUpdate::ToolCallUpdate(up) => {
+            let id = up.tool_call_id.0.to_string();
+            if up.fields.kind != Some(ToolKind::Think) && !children.think.contains(&id) {
+                return None;
+            }
+            id
+        }
+        _ => return None,
+    };
+    children.think.insert(id.clone());
+    children.discovering.insert(id.clone()).then_some(id)
+}
+
+/// Poll the engine's HTTP server for the child session a `task` tool call just
+/// created, then `session/load` it on this connection: opencode registers the
+/// session, replays its history and keeps forwarding its live updates (all
+/// tagged with the child's id — routed as `ChildUpdate` by the callback).
+/// The tool call's own ACP updates never name the child until it completes,
+/// hence the poll. Never `session/close`s it: that would abort the subagent.
+#[allow(clippy::too_many_arguments)]
+async fn discover_child(
+    conn: ConnectionTo<Agent>,
+    port: u16,
+    cwd: PathBuf,
+    parent: String,
+    call_id: String,
+    children: Arc<Mutex<Children>>,
+    tx: mpsc::UnboundedSender<(String, EngineEvent)>,
+    ws: String,
+) {
+    // The child is created shortly AFTER the tool call is first reported, so
+    // an older sibling from an earlier turn must never be mistaken for it.
+    let since = now_ms() - 2_000;
+    let dir = cwd.to_string_lossy().into_owned();
+    let url = format!(
+        "http://127.0.0.1:{port}/session/{parent}/children?directory={}",
+        crate::engine::opencode_http::urlencode(&dir)
+    );
+    let mut last_err = String::new();
+    // ponytail: fixed 40 x 250 ms poll (10 s); a long streamed tool input
+    // delays the child past that only for pathological prompts.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let list = match fetch_children(&url, &dir).await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let tracked: HashSet<String> = children.lock_safe().by_session.keys().cloned().collect();
+        let Some(child) = pick_new_child(&list, &tracked, since) else { continue };
+        // Register BEFORE loading so the replayed history routes as the child's.
+        children.lock_safe().by_session.insert(child.clone(), call_id.clone());
+        crate::logf!("acp", "subagent child found ws={ws} call={call_id} session={child} — session/load");
+        let _ = tx.send((ws.clone(), EngineEvent::ChildStarted { call_id, session_id: child.clone() }));
+        if let Err(e) = conn.send_request(LoadSessionRequest::new(child.clone(), cwd)).block_task().await {
+            crate::logf!("acp", "subagent session/load FAILED ws={ws} session={child}: {e}");
+        }
+        return;
+    }
+    crate::logf!("acp", "subagent child NOT found ws={ws} call={call_id} (last error: {last_err:?})");
+}
+
+/// `GET` the children list from `opencode acp`'s in-process server. No auth
+/// unless the user runs with `OPENCODE_SERVER_PASSWORD` (then the same basic
+/// credentials opencode's own clients send).
+async fn fetch_children(url: &str, dir: &str) -> Result<serde_json::Value, String> {
+    let client =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).build().map_err(|e| e.to_string())?;
+    let mut req = client.get(url).header("x-opencode-directory", dir);
+    if let Some(pw) = std::env::var("OPENCODE_SERVER_PASSWORD").ok().filter(|p| !p.is_empty()) {
+        let user = std::env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into());
+        req = req.basic_auth(user, Some(pw));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json().await.map_err(|e| e.to_string())
+}
+
+/// From a `/session/<id>/children` listing, the newest session that is not yet
+/// tracked and was created at or after `since` (ms epoch). `None` when the
+/// child hasn't shown up yet.
+fn pick_new_child(list: &serde_json::Value, tracked: &HashSet<String>, since: i64) -> Option<String> {
+    list.as_array()?
+        .iter()
+        .filter_map(|s| {
+            let id = s.get("id")?.as_str()?;
+            let created = s.pointer("/time/created").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+            (!tracked.contains(id) && created >= since).then(|| (created, id.to_string()))
+        })
+        .max_by_key(|(created, _)| *created)
+        .map(|(_, id)| id)
 }
 
 /// Pre-digest a session update into a BranchLab [`EngineEvent`]. Only the
@@ -498,6 +691,103 @@ fn to_permission_req(req: &RequestPermissionRequest) -> PermissionReq {
 mod tests {
     use super::*;
     use agent_client_protocol::schema::v1::SessionUpdate;
+
+    #[test]
+    fn newest_untracked_child_after_since_is_picked() {
+        let list = serde_json::json!([
+            { "id": "old", "parentID": "p", "time": { "created": 1_000 } },
+            { "id": "tracked", "parentID": "p", "time": { "created": 9_000 } },
+            { "id": "a", "parentID": "p", "time": { "created": 5_000 } },
+            { "id": "b", "parentID": "p", "time": { "created": 7_000 } },
+        ]);
+        let tracked: HashSet<String> = ["tracked".to_string()].into_iter().collect();
+        assert_eq!(pick_new_child(&list, &tracked, 4_000).as_deref(), Some("b"));
+        assert_eq!(pick_new_child(&list, &tracked, 8_000), None, "the only newer one is already tracked");
+        assert_eq!(pick_new_child(&list, &HashSet::new(), 0).as_deref(), Some("tracked"));
+        assert_eq!(pick_new_child(&serde_json::json!([]), &tracked, 0), None);
+        assert_eq!(pick_new_child(&serde_json::json!({ "not": "a list" }), &tracked, 0), None);
+        // A session without a timestamp is not excluded by the time filter.
+        assert_eq!(pick_new_child(&serde_json::json!([{ "id": "x" }]), &tracked, 4_000).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_think_call_is_reported_once_and_other_kinds_never() {
+        use agent_client_protocol::schema::v1 as acp;
+        let mut c = Children::default();
+        let task = SessionUpdate::ToolCall(acp::ToolCall::new("t1", "Task").kind(acp::ToolKind::Think));
+        assert_eq!(think_call(&task, &mut c).as_deref(), Some("t1"));
+        // Every later update of that call is a repeat.
+        let upd = SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new("t1", acp::ToolCallUpdateFields::default()));
+        assert_eq!(think_call(&upd, &mut c), None);
+        // A kind-less update of an unknown call is not a subagent...
+        let other = SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new("t2", acp::ToolCallUpdateFields::default()));
+        assert_eq!(think_call(&other, &mut c), None);
+        // ...unless it names the kind itself (initiating ToolCall missed).
+        let mut fields = acp::ToolCallUpdateFields::default();
+        fields.kind = Some(acp::ToolKind::Think);
+        let kinded = SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new("t2", fields));
+        assert_eq!(think_call(&kinded, &mut c).as_deref(), Some("t2"));
+        let bash = SessionUpdate::ToolCall(acp::ToolCall::new("b1", "ls").kind(acp::ToolKind::Execute));
+        assert_eq!(think_call(&bash, &mut c), None);
+    }
+
+    /// Real e2e for the subagent peek: a prompt that makes the agent use its
+    /// `task` tool must yield a ChildStarted and at least one ChildUpdate.
+    ///   cargo test --lib engine::acp::tests::child_peek_roundtrip -- --ignored --nocapture
+    #[test]
+    #[ignore = "spawns real `opencode acp`; run with --ignored"]
+    fn child_peek_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bl-acp-child-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "hi").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String, EngineEvent)>();
+        let handle = spawn_engine("child".to_string(), dir.clone(), None, tx);
+        tauri::async_runtime::block_on(async move {
+            use tokio::time::{timeout, Duration};
+            while let Ok(Some((_ws, ev))) = timeout(Duration::from_secs(40), rx.recv()).await {
+                match ev {
+                    EngineEvent::Ready { .. } => break,
+                    EngineEvent::Error(e) => panic!("engine error before ready: {e}"),
+                    _ => {}
+                }
+            }
+            handle.send(EngineCommand::Prompt {
+                inputs: vec![PromptInput::Text(
+                    "Use the task tool to have a subagent list the files in this directory and report them. \
+                     Do not list them yourself."
+                        .to_string(),
+                )],
+            });
+            let (mut started, mut updates, mut ended) = (0, 0, false);
+            while let Ok(Some((_ws, ev))) = timeout(Duration::from_secs(240), rx.recv()).await {
+                match ev {
+                    EngineEvent::ChildStarted { call_id, session_id } => {
+                        eprintln!("CHILD STARTED call={call_id} session={session_id}");
+                        started += 1;
+                    }
+                    EngineEvent::ChildUpdate { session_id, update } => {
+                        if let Some(label) = describe_update(&update) {
+                            eprintln!("CHILD UPDATE {session_id} {label}");
+                        }
+                        updates += 1;
+                    }
+                    EngineEvent::TurnEnded { stop, .. } => {
+                        eprintln!("TURN ENDED: {stop:?}");
+                        ended = true;
+                        break;
+                    }
+                    EngineEvent::Error(e) => panic!("engine error during turn: {e}"),
+                    EngineEvent::Closed => panic!("engine closed during turn"),
+                    _ => {}
+                }
+            }
+            eprintln!("child sessions started={started} child updates={updates}");
+            assert!(ended, "turn did not end within 240s");
+            assert!(started >= 1, "no ChildStarted — task tool not used or child not discovered");
+            assert!(updates >= 1, "no ChildUpdate — session/load did not replay/forward the child");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Real end-to-end smoke test against the installed `opencode acp` binary.
     /// Ignored by default (spawns a subprocess, needs opencode auth + network,

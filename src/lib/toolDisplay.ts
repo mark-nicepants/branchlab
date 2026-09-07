@@ -22,7 +22,8 @@ import {
   Wrench,
   type LucideIcon,
 } from "lucide-react";
-import type { DiffBlock, ToolBlock } from "./types";
+import { isTodoTool, isWorkBlock } from "./turnSegments";
+import type { Block, DiffBlock, ToolBlock } from "./types";
 
 /** The coarse family a tool belongs to; drives the outcome slot and the
  *  expanded payload. Unknown tools land in "other". */
@@ -153,6 +154,14 @@ export function describeTool(block: ToolBlock): ToolDescriptor {
   }
 }
 
+/** Steps a subagent has taken so far (thoughts + tool calls, todo updates
+ *  excluded — same filter as the transcript). 0 when the tool has no child. */
+export function subagentStepCount(block: ToolBlock): number {
+  return (block.subagent?.blocks ?? []).filter(
+    (b) => isWorkBlock(b) && !isTodoTool(b),
+  ).length;
+}
+
 /** The right-aligned outcome slot on a collapsed step line: numbers, never
  *  sentences. `null` = the step has nothing to report. */
 export type ToolOutcome =
@@ -161,17 +170,57 @@ export type ToolOutcome =
   | { type: "line"; line: number }
   | null;
 
+/** +/− for a step's diff from whichever side of the wire it has: the light
+ *  `summary` (snapshots) or the full `diff` (live deltas). */
+export function blockDiffStats(
+  block: ToolBlock,
+): { add: number; del: number } | null {
+  const d = block.summary?.diff;
+  if (d) return { add: d.add, del: d.del };
+  if (block.diff) return diffStats(block.diff);
+  return null;
+}
+
 export function toolOutcome(block: ToolBlock, kind: ToolKind): ToolOutcome {
-  if (kind === "edit" && block.diff) {
-    return { type: "diff", ...diffStats(block.diff) };
+  if (kind === "edit") {
+    const d = blockDiffStats(block);
+    if (d) return { type: "diff", ...d };
   }
-  if (kind === "search" && block.output != null) {
-    const count = block.output.split("\n").filter((l) => l.trim()).length;
-    return { type: "results", count };
+  if (kind === "search") {
+    if (block.summary) {
+      return { type: "results", count: block.summary.outputLines };
+    }
+    if (block.output != null) {
+      const count = block.output.split("\n").filter((l) => l.trim()).length;
+      return { type: "results", count };
+    }
   }
   if (kind === "read") {
     const line = block.locations?.find((l) => l.line != null)?.line;
     if (line != null) return { type: "line", line };
   }
   return null;
+}
+
+/** The work-section header meta: commands run and aggregate +/− across a run
+ *  of steps. One pass over the blocks; the caller memoizes on `work`, so a
+ *  collapsed section never re-walks its steps on unrelated re-renders. */
+export function workMeta(work: Block[]): {
+  commands: number;
+  add: number;
+  del: number;
+} {
+  let commands = 0;
+  let add = 0;
+  let del = 0;
+  for (const b of work) {
+    if (b.type !== "tool") continue;
+    if (describeTool(b).kind === "execute") commands++;
+    const d = blockDiffStats(b);
+    if (d) {
+      add += d.add;
+      del += d.del;
+    }
+  }
+  return { commands, add, del };
 }

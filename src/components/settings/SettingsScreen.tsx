@@ -20,6 +20,7 @@ import {
   CircleUser,
   FolderCog,
   FolderPlus,
+  Gauge,
   Palette,
   Search,
   Settings as SettingsIcon,
@@ -48,10 +49,13 @@ import {
 import { useTheme } from "../ThemeProvider";
 import { useAppUpdate } from "@/hooks/useUpdateChecker";
 import { useProjects } from "@/hooks/useProjects";
+import { useUsage } from "@/hooks/useUsage";
+import { UsageTab } from "./UsageTab";
 
 export type SettingsTab =
   | "general"
   | "accounts"
+  | "usage"
   | "models"
   | "themes"
   | "projects";
@@ -76,6 +80,8 @@ interface NavItem {
 const NAV: NavItem[] = [
   { id: "general", label: "General", icon: SettingsIcon, group: "top" },
   { id: "accounts", label: "Accounts", icon: CircleUser, group: "top" },
+  // Only listed while at least one subscription provider is attached.
+  { id: "usage", label: "Usage", icon: Gauge, group: "top" },
   { id: "models", label: "Models", icon: Boxes, group: "top" },
   { id: "themes", label: "Themes", icon: Palette, group: "top" },
   { id: "projects", label: "Projects", icon: FolderCog, group: "tools" },
@@ -91,6 +97,7 @@ export function SettingsScreen({
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const { clearPreview } = useTheme();
+  const hasUsage = useUsage().providers.length > 0;
 
   useEffect(() => {
     if (open) setTab(initialTab);
@@ -114,7 +121,9 @@ export function SettingsScreen({
                 gi > 0 && "mt-3 border-t border-sidebar-border pt-3",
               )}
             >
-              {NAV.filter((n) => n.group === group).map((n) => (
+              {NAV.filter(
+                (n) => n.group === group && (n.id !== "usage" || hasUsage),
+              ).map((n) => (
                 <button
                   key={n.id}
                   onClick={() => {
@@ -151,6 +160,7 @@ export function SettingsScreen({
               />
             )}
             {tab === "accounts" && <AccountsTab />}
+            {tab === "usage" && <UsageTab />}
             {tab === "models" && <ModelsTab />}
           </div>
         </div>

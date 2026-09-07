@@ -65,6 +65,18 @@ pub enum EngineCommand {
         reply: oneshot::Sender<Option<String>>,
     },
     Cancel,
+    /// Steer a running subagent: append a user message to its child session
+    /// (`session/prompt` on the same connection; the child's loop picks it up
+    /// at its next step). Its updates arrive as `ChildUpdate`s.
+    PromptChild {
+        session_id: String,
+        text: String,
+    },
+    /// Abort a running subagent (`session/cancel` on its child session). The
+    /// parent's task tool then fails with "Task cancelled".
+    CancelChild {
+        session_id: String,
+    },
     Shutdown,
 }
 
@@ -160,8 +172,16 @@ pub enum EngineEvent {
     /// The current prompt turn finished. `usage` carries the engine-reported
     /// per-turn token counts when available (ACP's unstable end-of-turn usage).
     TurnEnded { stop: StopKind, usage: Option<UsageInfo> },
+    /// A subagent (`task` tool, ACP `ToolKind::Think`) spawned a child session
+    /// the engine discovered and attached to (`session/load`); `call_id` is the
+    /// parent tool call it belongs to. Its transcript follows as `ChildUpdate`s.
+    ChildStarted { call_id: String, session_id: String },
+    /// A block-producing update from a child session — same opaque contract as
+    /// `Update`, folded into that child's own [`assembler::TurnAssembler`].
+    ChildUpdate { session_id: String, update: Box<assembler::RawUpdate> },
     /// The agent is asking permission; `reply` resolves with the chosen option id
-    /// (or `None` to cancel/reject).
+    /// (or `None` to cancel/reject). A child session's request arrives here too
+    /// and attaches to the live (parent) turn.
     Permission { req: PermissionReq, reply: oneshot::Sender<Option<String>> },
     /// A one-line lifecycle notice for the transcript (System/Info entry),
     /// e.g. the agent compacted its context (ACP's unstable `CompactionUpdate`).

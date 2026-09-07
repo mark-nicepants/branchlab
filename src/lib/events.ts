@@ -17,6 +17,7 @@ import type {
   ReviewInboxPayload,
   SessionPayload,
   TodosPayload,
+  UsagePayload,
   WorkspaceSetupPayload,
 } from "./types";
 
@@ -103,4 +104,9 @@ export function onGitHubLogin(cb: (p: GitHubLoginEvent) => void) {
 /** The "My work" board changed (any mutation, incl. backend auto-moves). */
 export function onTasksChanged(cb: (s: BoardSnapshot) => void) {
   return on("tasks:changed", cb);
+}
+
+/** Provider usage limits (Claude subscription / Copilot / Kimi) changed. */
+export function onUsageLimits(cb: (p: UsagePayload) => void) {
+  return on("usage:limits", cb);
 }
