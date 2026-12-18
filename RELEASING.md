@@ -37,7 +37,8 @@ Required GitHub secrets:
 - `TAURI_SIGNING_PRIVATE_KEY` — the **content** of `~/.tauri/branchlab.key`
   (Tauri v2 takes content or a path in this one variable; there is no
   `_PATH` variant).
-- `VPS_HOST` / `VPS_USER` / `VPS_PASSWORD` — shared with the website deploy.
+- `VPS_HOST` / `VPS_USER` / `VPS_PASSWORD` — SSH login used to upload the
+  artifacts to `~/apps/branchlab-releases` on the VPS.
 
 ## Hosting
 
