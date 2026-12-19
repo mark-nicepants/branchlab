@@ -1,10 +1,13 @@
 name: Deploy website
 
 # Builds and deploys branchlab.dev — only when the site actually changed.
-# The VPS runs docker with an existing `npm` network (nginx-proxy-manager
-# handles TLS + the public hostname and proxies to this container on :80).
+# CI builds the nginx image and pushes it to registry.mooibroek.dev; Coolify
+# (manage.nicepants.dev, app "branchlab-site" on server stan) pulls it and
+# swaps the container once the new one is healthy. The release artifacts in
+# ~/apps/branchlab-releases on the VPS are mounted in by Coolify.
 #
-# Required repo secrets: VPS_HOST, VPS_USER, VPS_PASSWORD.
+# Required repo secrets: REGISTRY_USERNAME, REGISTRY_PASSWORD, COOLIFY_TOKEN
+# (a Coolify API token with only the "deploy" ability).
 on:
   push:
     branches: [main]
@@ -41,39 +44,21 @@ jobs:
       - name: Build site (minify + WebP)
         run: npm run build
 
-      # Ship the built dist/ plus the Docker context to the VPS. `rm: true`
-      # clears the target dir first so stale assets never linger.
-      - name: Upload to VPS
-        uses: appleboy/scp-action@v1
+      - uses: docker/login-action@v3
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          password: ${{ secrets.VPS_PASSWORD }}
-          source: "src-website/dist,src-website/deploy"
-          target: ~/apps/branchlab-site
-          strip_components: 1
-          rm: true
+          registry: registry.mooibroek.dev
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
 
-      - name: Build image & restart container
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          password: ${{ secrets.VPS_PASSWORD }}
-          script: |
-            set -euo pipefail
-            cd ~/apps/branchlab-site
-            docker build -f deploy/Dockerfile -t branchlab-site:latest .
-            docker network inspect npm >/dev/null 2>&1 || docker network create npm
-            docker rm -f branchlab-site 2>/dev/null || true
-            # App releases live OUTSIDE ~/apps/branchlab-site (which the scp
-            # step wipes on every deploy) and are bind-mounted in, so they
-            # survive site redeploys. Uploaded per RELEASING.md.
-            mkdir -p ~/apps/branchlab-releases
-            docker run -d \
-              --name branchlab-site \
-              --restart unless-stopped \
-              --network npm \
-              -v ~/apps/branchlab-releases:/usr/share/nginx/html/releases:ro \
-              branchlab-site:latest
-            docker image prune -f
+      - name: Build & push image
+        run: |
+          docker build -f deploy/Dockerfile \
+            -t registry.mooibroek.dev/branchlab/site:latest \
+            -t registry.mooibroek.dev/branchlab/site:${{ github.sha }} .
+          docker push --all-tags registry.mooibroek.dev/branchlab/site
+
+      - name: Deploy (Coolify)
+        run: >-
+          curl -fsS -X POST
+          -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}"
+          "https://manage.nicepants.dev/api/v1/deploy?uuid=gixr7jb8iqxtgnprjgivng3h"

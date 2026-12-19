@@ -35,7 +35,7 @@ notify = "8"
 # Persistent chat cache — a BranchLab-owned SQLite store, independent of the
 # OpenCode engine, so the transcript survives restarts and engine session
 # compaction/clear. `bundled` compiles SQLite in-tree (no system libsqlite dep).
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Stable, sortable ids for conversations/entries/blocks (monotonic ULIDs).
 ulid = "3"
 base64 = "0.23"

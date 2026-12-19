@@ -18,11 +18,12 @@ npm run preview    # serve dist/ locally
 ```
 
 Deploys are automated: pushing changes under `src-website/` to `main` runs
-`.github/workflows/deploy-site.yml`, which builds `dist/`, uploads it to the
-VPS, and (re)builds a slim nginx:alpine container (`deploy/Dockerfile` +
-`deploy/nginx.conf`) named `branchlab-site` on the shared `npm` docker
-network — nginx-proxy-manager terminates TLS and proxies the public hostname
-to it on :80. Required repo secrets: `VPS_HOST`, `VPS_USER`, `VPS_PASSWORD`.
+`.github/workflows/deploy-site.yml`, which builds `dist/` into a slim
+nginx:alpine image (`deploy/Dockerfile` + `deploy/nginx.conf`), pushes it to
+`registry.mooibroek.dev/branchlab/site` and asks Coolify to deploy it. Coolify
+runs it on the shared `npm` docker network under the alias `branchlab-site`;
+nginx-proxy-manager terminates TLS and proxies the public hostname to it on :80.
+Required repo secrets: `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `COOLIFY_TOKEN`.
 
 The og:image stays PNG for social-card crawlers; everything else ships WebP.
 The auto-updater expects `https://branchlab.dev/releases/latest.json`, so
